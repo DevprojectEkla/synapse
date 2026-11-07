@@ -1,0 +1,156 @@
+# synapse
+
+Cross-session project memory for [Kiro](https://kiro.dev).
+
+## What it is, and why
+
+Kiro learns a lot about your projects during a session — decisions and their
+rationale, tribal procedures, the dangerous zones, how a repo maps to another,
+your business glossary, how a past bug was actually resolved. When the session
+ends, that knowledge is gone and the next session re-derives it from scratch.
+
+synapse is a small local service that gives Kiro a durable place to **read**
+that knowledge at the start of work and **write** to it as it learns, with
+minimal supervision. It stores the kind of knowledge that is *not* cheaply
+re-derived from the code:
+
+- **decision** — a choice plus its rationale ("we map Postgres to 5433 because…")
+- **procedure** — a repeatable how-to ("to run migrations you must…")
+- **gotcha** — a dangerous zone / sharp edge ("touching X silently breaks Y")
+- **glossary** — a business or domain term and its meaning
+- **relation** — a cross-repo relationship ("service-a's events feed service-b")
+- **bug_resolution** — a past bug and how it was actually fixed
+- **fact** — a durable fact that does not fit the above
+
+Autonomy is kept safe by mechanics rather than by asking permission on every
+write:
+
+- **Semantic dedup on write** — adding a note that is a near-duplicate of an
+  existing one is rejected (above a cosine-similarity threshold), so the base
+  does not fill with restatements.
+- **Traceability** — every note carries a type, source, confidence (1-5),
+  timestamps and an optional `supersedes` pointer; notes can be linked.
+- **Soft-delete** — notes are *deprecated*, never hard-deleted, so history and
+  the reason a thing stopped being true are preserved.
+
+### v1 scope
+
+v1 is the **memory / knowledge layer only**. Code indexing, semantic *code*
+search, tree-sitter parsing and a Neo4j graph are explicitly **deferred** and
+are not part of this release.
+
+## Architecture
+
+- A [typer](https://typer.tiangolo.com) CLI (`synapse …`).
+- A local stdio **MCP server** (`synapse serve-mcp`) that Kiro connects to.
+- **Postgres + [pgvector](https://github.com/pgvector/pgvector)** for storage
+  and cosine similarity search.
+- Local embeddings via [fastembed](https://github.com/qdrant/fastembed)
+  (`jinaai/jina-embeddings-v2-base-code`, 768-dimensional). No data leaves your
+  machine.
+
+## Requirements
+
+- [uv](https://docs.astral.sh/uv/) (manages the Python 3.11+ interpreter and deps)
+- Docker + Docker Compose (for the Postgres container)
+
+## Setup
+
+```sh
+# 1. Install dependencies into a managed virtualenv
+uv sync
+
+# 2. Create your local config (defaults work out of the box)
+cp .env.example .env
+
+# 3. Start Postgres + pgvector (maps to host port 5433 to avoid a local 5432)
+docker compose up -d
+
+# 4. Initialize the schema (idempotent — safe to re-run)
+uv run synapse init-db
+```
+
+The first embedding call downloads the fastembed model (~hundreds of MB) into a
+local cache; this needs network access once.
+
+## Usage
+
+Every command is run with `uv run synapse …`.
+
+```sh
+# Initialize / migrate the schema (idempotent)
+uv run synapse init-db
+
+# Add a note (deduped automatically)
+uv run synapse add \
+  --type decision \
+  --title "Synapse Postgres uses host 5433" \
+  --content "Host 5432 is taken by another local Postgres, so the container maps to 5433." \
+  --repo synapse --tag infra --confidence 4
+
+# Semantic search over active notes (optionally filter by repo / type)
+uv run synapse search "why does the db listen on 5433" --repo synapse --limit 5
+
+# Aggregate counts of the knowledge base
+uv run synapse stats
+
+# Export everything to JSON (stdout, or a file with --out)
+uv run synapse export --out synapse-backup.json
+
+# Import from a JSON export (see "Import" note below)
+uv run synapse import synapse-backup.json
+
+# Run the MCP stdio server (normally launched by Kiro, not by hand)
+uv run synapse serve-mcp
+```
+
+Run `uv run synapse --help` (or `uv run synapse <command> --help`) for the full
+list of options.
+
+## How Kiro uses it
+
+Kiro talks to synapse through the MCP server (`synapse serve-mcp`), which
+exposes seven tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `memory_search` | Semantic search over active notes. |
+| `memory_add` | Store a durable, non-trivial piece of knowledge (deduped). |
+| `memory_update` | Refine an existing note (re-embeds when text changes). |
+| `memory_get_context` | Load the active knowledge for one repo. |
+| `memory_link` | Create a directed relation between two notes. |
+| `memory_deprecate` | Soft-delete a note (optionally superseded by another). |
+| `memory_stats` | Aggregate counts for a quick health overview. |
+
+To wire it into Kiro, register the server in your workspace's
+`.kiro/settings/mcp.json` with `command: "uv"` and
+`args: ["run", "--directory", "<path-to>/synapse", "synapse", "serve-mcp"]`,
+and pass the `SYNAPSE_DB_*` and `SYNAPSE_EMBEDDING_MODEL` env vars.
+
+A companion steering file (`.kiro/steering/synapse-memory.md`, `inclusion:
+always`) tells Kiro to query `memory_get_context` / `memory_search` *before*
+exploring a repo from scratch, and to call `memory_add` whenever it learns a
+durable, non-trivial fact. The read-only tools (`memory_search`,
+`memory_get_context`, `memory_stats`) are safe to auto-approve.
+
+## Import recomputes embeddings
+
+`synapse import` does **not** trust any stored vectors. It recomputes each
+note's embedding from its title and content on insert. This keeps imports
+correct across embedding-model or dimension changes; the export JSON documents
+this with `"embeddings": "recomputed-on-import"`. The trade-off is that import
+needs the embedding model available (network for the first download).
+
+## Configuration
+
+All settings are environment variables prefixed `SYNAPSE_` (see `.env.example`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SYNAPSE_DB_HOST` | `localhost` | Postgres host |
+| `SYNAPSE_DB_PORT` | `5433` | Postgres port (container maps 5432 → 5433) |
+| `SYNAPSE_DB_NAME` | `synapse` | Database name |
+| `SYNAPSE_DB_USER` | `synapse` | Database user |
+| `SYNAPSE_DB_PASSWORD` | `synapse` | Database password |
+| `SYNAPSE_EMBEDDING_MODEL` | `jinaai/jina-embeddings-v2-base-code` | fastembed model (768-dim) |
+| `SYNAPSE_SIMILARITY_THRESHOLD` | `0.90` | Cosine similarity at/above which a new note is treated as a near-duplicate |

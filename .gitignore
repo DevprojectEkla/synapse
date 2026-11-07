@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtualenv (managed by uv)
+.venv/
+
+# Environment / secrets
+.env
+
+# fastembed / HuggingFace model cache
+.fastembed_cache/
+.cache/
+*.onnx
+
+# OS
+.DS_Store

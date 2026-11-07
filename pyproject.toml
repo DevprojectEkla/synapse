@@ -1,0 +1,24 @@
+[project]
+name = "synapse"
+version = "0.1.0"
+description = "Cross-session project memory for Kiro: a local stdio MCP server + CLI backed by Postgres/pgvector and local fastembed embeddings."
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12",
+    "mcp>=1.2",
+    "fastembed>=0.4",
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.3.6",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+]
+
+[project.scripts]
+synapse = "synapse.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/synapse"]
