@@ -8,6 +8,8 @@ are the pydantic models from :mod:`synapse.models`.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -16,14 +18,20 @@ from pgvector import Vector
 from psycopg.rows import dict_row
 
 from . import db
-from .config import get_settings
+from .config import _normalize_path, get_settings
 from .embedding import embed
 from .models import (
     AddResult,
+    Freshness,
+    LocateResult,
     Note,
+    NoteFreshness,
+    NoteSource,
     NoteStatus,
     NoteType,
+    NoteWithFreshness,
     SearchResult,
+    SourceRef,
 )
 
 # Columns selected when hydrating a Note (embedding is never returned).
@@ -43,6 +51,276 @@ def _as_list(values: Iterable[str] | None) -> list[str]:
     return list(values) if values else []
 
 
+# --- Freshness (read-time, never stored) -------------------------------------
+
+
+def _rollup(sources: list[NoteSource], current: dict[tuple[str, str], str | None]) -> NoteFreshness:
+    """Roll a note's sources up to a single freshness state.
+
+    ``sources`` are :class:`NoteSource` instances carrying the stored hash;
+    ``current`` maps ``(repo, rel_path) -> current indexed hash`` (``None`` when
+    the file is not in the index). Precedence, applied per source then combined:
+
+    * ``fresh`` — the note has ≥ 1 source and *every* source's stored hash
+      equals the current indexed hash;
+    * ``stale`` — at least one source's current hash **differs** from the stored
+      hash (this **dominates** ``unknown`` — a known change is the actionable
+      signal and must never be buried);
+    * ``unknown`` — the note has no sources, or (absent any stale source) at
+      least one source is unresolvable (no stored hash, or file not indexed).
+    """
+    if not sources:
+        return NoteFreshness(state=Freshness.UNKNOWN)
+
+    enriched: list[NoteSource] = []
+    any_stale = False
+    any_unknown = False
+    for s in sources:
+        cur_hash = current.get((s.repo, s.rel_path))
+        if s.content_hash is None or cur_hash is None:
+            state = Freshness.UNKNOWN
+            any_unknown = True
+        elif cur_hash == s.content_hash:
+            state = Freshness.FRESH
+        else:
+            state = Freshness.STALE
+            any_stale = True
+        enriched.append(s.model_copy(update={"current_hash": cur_hash, "state": state}))
+
+    if any_stale:
+        overall = Freshness.STALE
+    elif any_unknown:
+        overall = Freshness.UNKNOWN
+    else:
+        overall = Freshness.FRESH
+    stale_paths = [e.rel_path for e in enriched if e.state == Freshness.STALE]
+    return NoteFreshness(state=overall, sources=enriched, stale_paths=stale_paths)
+
+
+def _freshness_for_notes(
+    cur: psycopg.Cursor, note_ids: list[str]
+) -> dict[str, NoteFreshness]:
+    """Compute freshness for a batch of notes in exactly TWO queries.
+
+    Query 1 fetches every source for the batch (``WHERE note_id = ANY(...)``).
+    Query 2 fetches the current indexed hash for the distinct ``(repo,
+    rel_path)`` pairs via a VALUES-join against ``files``, taking the
+    deterministic winner (lowest ``root`` lexicographically) with
+    ``DISTINCT ON (repo, rel_path) ... ORDER BY repo, rel_path, root``. The
+    roll-up happens in Python, so the query count is constant regardless of how
+    many notes or sources are involved and the load-bearing ``search`` SQL is
+    never touched.
+    """
+    out: dict[str, NoteFreshness] = {
+        nid: NoteFreshness(state=Freshness.UNKNOWN) for nid in note_ids
+    }
+    if not note_ids:
+        return out
+
+    cur.execute(
+        "SELECT note_id, repo, rel_path, content_hash, hashed_at "
+        "FROM note_sources WHERE note_id = ANY(%s) "
+        "ORDER BY note_id, repo, rel_path",
+        (note_ids,),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return out
+
+    pairs = sorted({(r["repo"], r["rel_path"]) for r in rows})
+    current = _current_hashes_for_pairs(cur, pairs)
+
+    grouped: dict[str, list[NoteSource]] = {}
+    for r in rows:
+        grouped.setdefault(str(r["note_id"]), []).append(
+            NoteSource(
+                repo=r["repo"],
+                rel_path=r["rel_path"],
+                content_hash=r["content_hash"],
+                hashed_at=r["hashed_at"],
+            )
+        )
+    for nid, srcs in grouped.items():
+        out[nid] = _rollup(srcs, current)
+    return out
+
+
+def _current_hashes_for_pairs(
+    cur: psycopg.Cursor, pairs: list[tuple[str, str]]
+) -> dict[tuple[str, str], str | None]:
+    """Return current indexed hashes for ``(repo, rel_path)`` pairs, one query.
+
+    Uses a VALUES-join against ``files`` with ``DISTINCT ON (repo, rel_path)``
+    and ``ORDER BY repo, rel_path, root`` so the winner is the lowest root when
+    the same ``(repo, rel_path)`` exists under multiple roots.
+    """
+    current: dict[tuple[str, str], str | None] = {}
+    if not pairs:
+        return current
+
+    from psycopg import sql
+
+    values = sql.SQL(", ").join(sql.SQL("(%s, %s)") for _ in pairs)
+    params: list[str] = []
+    for repo, rel_path in pairs:
+        params.extend((repo, rel_path))
+    query = sql.SQL(
+        "SELECT DISTINCT ON (f.repo, f.rel_path) f.repo, f.rel_path, f.content_hash "
+        "FROM files f JOIN (VALUES {values}) AS p(repo, rel_path) "
+        "ON f.repo = p.repo AND f.rel_path = p.rel_path "
+        "ORDER BY f.repo, f.rel_path, f.root"
+    ).format(values=values)
+    cur.execute(query, params)
+    for fr in cur.fetchall():
+        current[(fr["repo"], fr["rel_path"])] = fr["content_hash"]
+    return current
+
+
+def _current_hash_for(cur: psycopg.Cursor, repo: str, rel_path: str) -> str | None:
+    """Return the current indexed hash for one ``(repo, rel_path)``.
+
+    Used only on the single-note paths (``verify``, ``get_note``); the list
+    paths use the batched :func:`_freshness_for_notes`. Picks the lowest-root
+    winner when the pair exists under several roots.
+    """
+    cur.execute(
+        "SELECT content_hash FROM files WHERE repo = %s AND rel_path = %s "
+        "ORDER BY root LIMIT 1",
+        (repo, rel_path),
+    )
+    row = cur.fetchone()
+    return row["content_hash"] if row is not None else None
+
+
+# --- Source resolution (add / update / verify) -------------------------------
+
+
+def _coerce_source_refs(sources: Iterable[SourceRef | dict[str, Any]]) -> list[SourceRef]:
+    """Coerce raw dicts/models into :class:`SourceRef` instances."""
+    refs: list[SourceRef] = []
+    for item in sources:
+        refs.append(item if isinstance(item, SourceRef) else SourceRef.model_validate(item))
+    return refs
+
+
+def _resolve_source(cur: psycopg.Cursor, ref: SourceRef) -> dict[str, Any]:
+    """Resolve one caller-supplied source to ``{repo, rel_path, content_hash, hashed_at}``.
+
+    Handles the two accepted shapes:
+
+    * ``{repo, rel_path}`` — normalized to POSIX, leading ``/`` stripped;
+    * ``{path}`` — normalized via :func:`_normalize_path`, matched to an indexed
+      ``abs_path`` or, failing that, attributed to the first configured root it
+      is contained in (``repo`` = first segment, ``"."`` when directly under the
+      root).
+
+    synapse computes the hash itself from the index: when a ``files`` row exists
+    for the pair, its ``content_hash`` and ``hashed_at = now()`` are returned;
+    when the pair is not yet indexed, ``content_hash``/``hashed_at`` are ``None``
+    (*resolvable-later*). A plain ``{path}`` outside every configured root and
+    not in the index is rejected with :class:`ValueError` — a path we cannot
+    attribute to a repo is almost always a caller mistake, not a silent guess.
+    """
+    repo: str | None
+    rel_path: str | None
+
+    if ref.repo and ref.rel_path:
+        repo = ref.repo
+        rel_path = ref.rel_path.lstrip("/")
+        rel_path = Path(rel_path).as_posix()
+    elif ref.path:
+        norm = _normalize_path(ref.path)
+        cur.execute(
+            "SELECT repo, rel_path FROM files WHERE abs_path = %s ORDER BY root LIMIT 1",
+            (norm,),
+        )
+        found = cur.fetchone()
+        if found is not None:
+            repo, rel_path = found["repo"], found["rel_path"]
+        else:
+            repo, rel_path = _attribute_path_to_root(norm)
+            if repo is None:
+                raise ValueError(
+                    f"Source path is outside all configured repo roots and not "
+                    f"indexed: {ref.path!r}. Provide {{repo, rel_path}} or add the "
+                    f"root to SYNAPSE_REPO_ROOTS."
+                )
+    else:
+        raise ValueError(
+            "Each source must provide either {repo, rel_path} or {path}; "
+            f"got {ref.model_dump(exclude_none=True)!r}."
+        )
+
+    content_hash = _current_hash_for(cur, repo, rel_path)
+    hashed_at = datetime.now(timezone.utc) if content_hash is not None else None
+    return {
+        "repo": repo,
+        "rel_path": rel_path,
+        "content_hash": content_hash,
+        "hashed_at": hashed_at,
+    }
+
+
+def _attribute_path_to_root(norm_path: str) -> tuple[str | None, str | None]:
+    """Attribute a normalized absolute path to the first containing root.
+
+    Returns ``(repo, rel_path)`` or ``(None, None)`` when the path is under no
+    configured root. ``repo`` is the first path segment under the root, or
+    ``"."`` when the file sits directly in the root.
+    """
+    target = Path(norm_path)
+    for root in get_settings().effective_repo_roots:
+        root_path = Path(root)
+        if target.is_relative_to(root_path):
+            rel_path = target.relative_to(root_path).as_posix()
+            repo = rel_path.split("/", 1)[0] if "/" in rel_path else "."
+            return repo, rel_path
+    return None, None
+
+
+def _replace_sources(
+    cur: psycopg.Cursor, note_id: str, refs: list[SourceRef]
+) -> list[dict[str, Any]]:
+    """Replace a note's source set with the resolved ``refs`` (delete-then-insert).
+
+    Returns a report list, one entry per source, each
+    ``{repo, rel_path, resolved}`` where ``resolved is False`` marks a
+    resolvable-later source (file not yet in the index).
+    """
+    cur.execute("DELETE FROM note_sources WHERE note_id = %s", (note_id,))
+    return _insert_sources(cur, note_id, refs)
+
+
+def _insert_sources(
+    cur: psycopg.Cursor, note_id: str, refs: list[SourceRef]
+) -> list[dict[str, Any]]:
+    """Upsert resolved ``refs`` for ``note_id``; return a per-source report."""
+    report: list[dict[str, Any]] = []
+    for ref in refs:
+        resolved = _resolve_source(cur, ref)
+        cur.execute(
+            "INSERT INTO note_sources (note_id, repo, rel_path, content_hash, hashed_at) "
+            "VALUES (%s, %s, %s, %s, %s) "
+            "ON CONFLICT (note_id, repo, rel_path) DO UPDATE SET "
+            "content_hash = EXCLUDED.content_hash, hashed_at = EXCLUDED.hashed_at",
+            (
+                note_id,
+                resolved["repo"],
+                resolved["rel_path"],
+                resolved["content_hash"],
+                resolved["hashed_at"],
+            ),
+        )
+        report.append(
+            {
+                "repo": resolved["repo"],
+                "rel_path": resolved["rel_path"],
+                "resolved": resolved["content_hash"] is not None,
+            }
+        )
+    return report
+
+
 def add(
     type: NoteType | str,
     title: str,
@@ -51,6 +329,7 @@ def add(
     tags: Sequence[str] = (),
     confidence: int = 3,
     source: str = "kiro-session",
+    sources: Sequence[SourceRef | dict[str, Any]] | None = None,
     conn: psycopg.Connection | None = None,
 ) -> AddResult:
     """Add a note, skipping it when an active near-duplicate already exists.
@@ -60,8 +339,17 @@ def add(
     (``1 - distance``) is at or above ``settings.similarity_threshold`` the add
     is skipped and the result points at that duplicate; otherwise the note is
     inserted and returned.
+
+    ``source`` (singular) is the free-form provenance string stored on the
+    ``notes.source`` column. ``sources`` (plural) is a distinct, optional list
+    of file anchors — each ``{repo, rel_path}`` or ``{path}`` — written to the
+    ``note_sources`` table so the note's freshness can be tracked. synapse
+    computes every hash itself from the file index; callers never supply a hash.
+    Sources are written only after the note row exists and in the same
+    transaction, so a near-duplicate rollback leaves no orphan sources.
     """
     settings = get_settings()
+    source_refs = _coerce_source_refs(sources) if sources else []
     type_value = type.value if isinstance(type, NoteType) else str(type)
     vector = Vector(embed(f"{title}\n{content}"))
 
@@ -105,8 +393,11 @@ def add(
                 ),
             )
             created = _row_to_note(cur.fetchone())
+            source_report = (
+                _insert_sources(cur, str(created.id), source_refs) if source_refs else []
+            )
         conn.commit()
-        return AddResult(created=created)
+        return AddResult(created=created, sources=source_report)
     finally:
         if own_conn:
             conn.close()
@@ -153,11 +444,18 @@ def search(
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, bind)
             rows = cur.fetchall()
-        results: list[SearchResult] = []
-        for row in rows:
-            similarity = float(row.pop("similarity"))
-            results.append(SearchResult(note=_row_to_note(row), similarity=similarity))
-        return results
+            notes = [(float(row.pop("similarity")), _row_to_note(row)) for row in rows]
+            # Batched freshness: two queries for the whole result set, never
+            # one-per-note (keeps the delicate double-vector SELECT untouched).
+            freshness = _freshness_for_notes(cur, [str(note.id) for _, note in notes])
+        return [
+            SearchResult(
+                note=note,
+                similarity=similarity,
+                freshness=freshness.get(str(note.id)),
+            )
+            for similarity, note in notes
+        ]
     finally:
         if own_conn:
             conn.close()
@@ -178,6 +476,7 @@ _UPDATABLE_FIELDS = {
 def update(
     id: UUID | str,
     conn: psycopg.Connection | None = None,
+    sources: Sequence[SourceRef | dict[str, Any]] | None = None,
     **fields: Any,
 ) -> Note:
     """Update the given fields of a note, re-embedding when text changes.
@@ -185,10 +484,19 @@ def update(
     ``updated_at`` and ``last_verified_at`` are always set to ``now()``. If
     ``title`` or ``content`` change, the embedding is recomputed from the new
     values.
+
+    ``sources`` (file anchors, distinct from the scalar ``source`` provenance
+    field) is a first-class parameter handled explicitly — it is never routed
+    through ``**fields`` and ``_UPDATABLE_FIELDS`` is unchanged. Passing a list
+    **replaces** the note's entire source set (delete-then-insert in the same
+    transaction); passing ``None`` leaves the existing set untouched. synapse
+    computes every source hash itself; callers never supply one.
     """
     unknown = set(fields) - _UPDATABLE_FIELDS
     if unknown:
         raise ValueError(f"Unknown note field(s): {sorted(unknown)}")
+
+    source_refs = _coerce_source_refs(sources) if sources is not None else None
 
     own_conn = conn is None
     conn = conn or db.connect()
@@ -231,6 +539,9 @@ def update(
             if row is None:
                 raise ValueError(f"Note {id} not found")
             note = _row_to_note(row)
+
+            if source_refs is not None:
+                _replace_sources(cur, str(note.id), source_refs)
         conn.commit()
         return note
     finally:
@@ -242,11 +553,13 @@ def get_context(
     repo: str,
     limit: int = 50,
     conn: psycopg.Connection | None = None,
-) -> list[Note]:
-    """Return active notes for ``repo`` ordered for context loading.
+) -> list[NoteWithFreshness]:
+    """Return active notes for ``repo``, each with its freshness, for context loading.
 
     Ordered by ``type``, then ``confidence`` descending, then most recently
-    updated first.
+    updated first. Each note is paired with its read-time freshness (computed in
+    two batched queries over the whole result set); a note with no sources reads
+    ``unknown``.
     """
     own_conn = conn is None
     conn = conn or db.connect()
@@ -258,11 +571,171 @@ def get_context(
                 "ORDER BY type, confidence DESC, updated_at DESC LIMIT %s",
                 (repo, limit),
             )
-            rows = cur.fetchall()
-        return [_row_to_note(row) for row in rows]
+            notes = [_row_to_note(row) for row in cur.fetchall()]
+            freshness = _freshness_for_notes(cur, [str(n.id) for n in notes])
+        return [
+            NoteWithFreshness(
+                note=n,
+                freshness=freshness.get(str(n.id), NoteFreshness(state=Freshness.UNKNOWN)),
+            )
+            for n in notes
+        ]
     finally:
         if own_conn:
             conn.close()
+
+
+def _like_escape(s: str) -> str:
+    """Escape LIKE/ILIKE metacharacters for a literal substring match.
+
+    Escapes ``\\``, ``%`` and ``_`` so a query is matched literally; the caller
+    wraps the result as ``f"%{escaped}%"`` and binds it with an explicit
+    ``ESCAPE '\\'`` clause (Postgres only honors a custom escape char when the
+    clause is present).
+    """
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def locate(
+    query: str,
+    repo: str | None = None,
+    limit: int = 20,
+    conn: psycopg.Connection | None = None,
+) -> list[LocateResult]:
+    """Find indexed files whose relative path contains ``query`` (case-insensitive).
+
+    ``query`` is matched as a literal substring of ``rel_path`` (filename,
+    directory, or any path segment, so multi-segment queries like
+    ``billing/migrations`` work). Results are de-duplicated by ``abs_path``
+    (same physical file under overlapping roots collapses to one) and ordered
+    shortest relative path first, then lexicographically. Returns at most
+    ``limit`` hits.
+    """
+    pattern = f"%{_like_escape(query)}%"
+    own_conn = conn is None
+    conn = conn or db.connect()
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT DISTINCT ON (abs_path) repo, rel_path, abs_path "
+                "FROM files "
+                "WHERE rel_path ILIKE %s ESCAPE '\\' "
+                "AND (%s::text IS NULL OR repo = %s) "
+                "ORDER BY abs_path, length(rel_path), rel_path "
+                "LIMIT %s",
+                (pattern, repo, repo, limit),
+            )
+            rows = cur.fetchall()
+        return [LocateResult(**row) for row in rows]
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def _freshness_for_single(cur: psycopg.Cursor, note_id: str) -> NoteFreshness:
+    """Compute freshness for one note using the per-pair single-source lookup."""
+    cur.execute(
+        "SELECT repo, rel_path, content_hash, hashed_at FROM note_sources "
+        "WHERE note_id = %s ORDER BY repo, rel_path",
+        (note_id,),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return NoteFreshness(state=Freshness.UNKNOWN)
+    sources = [
+        NoteSource(
+            repo=r["repo"],
+            rel_path=r["rel_path"],
+            content_hash=r["content_hash"],
+            hashed_at=r["hashed_at"],
+        )
+        for r in rows
+    ]
+    current = {
+        (s.repo, s.rel_path): _current_hash_for(cur, s.repo, s.rel_path) for s in sources
+    }
+    return _rollup(sources, current)
+
+
+def get_note(id: UUID | str, conn: psycopg.Connection | None = None) -> NoteWithFreshness:
+    """Return a single note by id with its sources and read-time freshness.
+
+    Raises :class:`ValueError` if the id is not a valid UUID or no such note
+    exists.
+    """
+    note_id = _validate_uuid(id)
+    own_conn = conn is None
+    conn = conn or db.connect()
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"SELECT {_NOTE_COLUMNS} FROM notes WHERE id = %s", (note_id,)
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise ValueError(f"Note {id} not found")
+            note = _row_to_note(row)
+            freshness = _freshness_for_single(cur, note_id)
+        return NoteWithFreshness(note=note, freshness=freshness)
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def verify(id: UUID | str, conn: psycopg.Connection | None = None) -> NoteWithFreshness:
+    """Re-hash a note's sources from the index and stamp ``last_verified_at``.
+
+    For each source, the current indexed hash is looked up and stored (with
+    ``hashed_at = now()``); a source whose file is not in the index keeps a
+    ``NULL`` hash (resolvable-later). ``notes.last_verified_at`` is set to now.
+    Returns the note with refreshed freshness — ``fresh`` when every source
+    resolved, ``unknown`` when some source files are still missing. Run
+    ``index-repos`` first if files changed on disk.
+    """
+    note_id = _validate_uuid(id)
+    own_conn = conn is None
+    conn = conn or db.connect()
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT id FROM notes WHERE id = %s", (note_id,))
+            if cur.fetchone() is None:
+                raise ValueError(f"Note {id} not found")
+
+            cur.execute(
+                "SELECT repo, rel_path FROM note_sources WHERE note_id = %s",
+                (note_id,),
+            )
+            for src in cur.fetchall():
+                current = _current_hash_for(cur, src["repo"], src["rel_path"])
+                if current is not None:
+                    cur.execute(
+                        "UPDATE note_sources SET content_hash = %s, hashed_at = now() "
+                        "WHERE note_id = %s AND repo = %s AND rel_path = %s",
+                        (current, note_id, src["repo"], src["rel_path"]),
+                    )
+
+            cur.execute(
+                f"UPDATE notes SET last_verified_at = now() WHERE id = %s "
+                f"RETURNING {_NOTE_COLUMNS}",
+                (note_id,),
+            )
+            note = _row_to_note(cur.fetchone())
+            freshness = _freshness_for_single(cur, note_id)
+        conn.commit()
+        return NoteWithFreshness(note=note, freshness=freshness)
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def _validate_uuid(id: UUID | str) -> str:
+    """Return the canonical string form of ``id``, raising on an invalid UUID."""
+    if isinstance(id, UUID):
+        return str(id)
+    try:
+        return str(UUID(str(id)))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError(f"Invalid note id (not a UUID): {id!r}") from exc
 
 
 def link(

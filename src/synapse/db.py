@@ -46,6 +46,54 @@ CREATE INDEX IF NOT EXISTS notes_embedding_hnsw
     ON notes USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS notes_repos_gin ON notes USING gin (repos);
 CREATE INDEX IF NOT EXISTS notes_tags_gin  ON notes USING gin (tags);
+
+-- ============================================================
+-- Appended for file-index + note-freshness. ORDER IS SIGNIFICANT.
+-- The whole string runs in one transaction, so every object a later
+-- statement depends on must already exist when it runs:
+--   1) extension + column (dependencies) FIRST
+--   2) tables
+--   3) indexes LAST (the trigram index depends on pg_trgm from step 1)
+-- Never move the trigram index above CREATE EXTENSION pg_trgm — on a fresh DB
+-- that raises "operator class gin_trgm_ops does not exist" and rolls back the
+-- whole init-db transaction.
+-- ============================================================
+
+-- (1) dependencies first
+CREATE EXTENSION IF NOT EXISTS pg_trgm;  -- gin_trgm_ops for memory_locate
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS last_verified_at timestamptz;
+
+-- (2) tables
+CREATE TABLE IF NOT EXISTS files (
+    id           bigserial PRIMARY KEY,
+    root         text NOT NULL,              -- normalized absolute root dir
+    repo         text NOT NULL,              -- top-level subdir under root ('.' = root itself)
+    rel_path     text NOT NULL,              -- path relative to root (POSIX separators)
+    abs_path     text NOT NULL,              -- normalized absolute path
+    content_hash text NOT NULL,              -- sha256 hex of file bytes
+    size         bigint NOT NULL,
+    mtime        double precision NOT NULL,  -- st_mtime (epoch seconds, sub-second)
+    indexed_at   timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (root, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS note_sources (
+    id           bigserial PRIMARY KEY,
+    note_id      uuid NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    repo         text NOT NULL,
+    rel_path     text NOT NULL,
+    content_hash text,                       -- NULL = resolvable-later (not yet indexed)
+    hashed_at    timestamptz,                -- NULL when content_hash is NULL
+    UNIQUE (note_id, repo, rel_path)
+);
+
+-- (3) indexes last (trigram index is intentionally the final statement)
+CREATE INDEX IF NOT EXISTS files_repo_idx        ON files (repo);
+CREATE INDEX IF NOT EXISTS files_repo_rel_idx    ON files (repo, rel_path);
+CREATE INDEX IF NOT EXISTS files_abs_idx         ON files (abs_path);
+CREATE INDEX IF NOT EXISTS note_sources_note_idx ON note_sources (note_id);
+CREATE INDEX IF NOT EXISTS note_sources_file_idx ON note_sources (repo, rel_path);
+CREATE INDEX IF NOT EXISTS files_rel_trgm_idx    ON files USING gin (rel_path gin_trgm_ops);
 """
 
 

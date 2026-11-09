@@ -6,9 +6,29 @@ optional ``.env`` file via pydantic-settings.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from functools import lru_cache
+from pathlib import Path
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Split raw env strings on commas and newlines (never on whitespace: macOS
+# paths routinely contain spaces).
+_ROOTS_SPLIT_RE = re.compile(r"[,\n]")
+
+
+def _normalize_path(p: str) -> str:
+    """Canonicalize a filesystem path for apples-to-apples comparison.
+
+    Expands ``~``, resolves ``.``/``..`` and symlinked parents, and returns an
+    absolute path **whether or not it currently exists** (``strict=False``).
+    This is the single normalizer used for both configured roots and any
+    caller-supplied path, so every containment test compares like with like.
+    """
+    return str(Path(p).expanduser().resolve(strict=False))
 
 
 class Settings(BaseSettings):
@@ -39,6 +59,52 @@ class Settings(BaseSettings):
     # --- Behaviour ---
     similarity_threshold: float = 0.90
 
+    # --- Repo roots / file index ---
+    # A root is a PARENT directory whose immediate children are repos; see the
+    # indexer module and ``.env.example`` for the repo-derivation contract.
+    repo_roots: list[str] = Field(default_factory=list)  # SYNAPSE_REPO_ROOTS
+    repo_root: str | None = None  # SYNAPSE_REPO_ROOT (back-compat, single root)
+    index_max_file_bytes: int = 2_000_000  # SYNAPSE_INDEX_MAX_FILE_BYTES
+    respect_gitignore: bool = True  # SYNAPSE_RESPECT_GITIGNORE
+
+    @field_validator("repo_roots", mode="before")
+    @classmethod
+    def _parse_repo_roots(cls, value: object) -> object:
+        """Parse ``SYNAPSE_REPO_ROOTS`` from env, tolerant of human input.
+
+        Accepts (in order of preference):
+
+        * a JSON array (the canonical, unambiguous form pydantic-settings
+          expects), e.g. ``["/a","/b"]``;
+        * a comma- or newline-separated list, e.g. ``/a,/b``;
+        * an ``os.pathsep``-separated list (``:`` on POSIX, ``;`` on Windows).
+
+        A value that is already a list (set programmatically, or decoded by
+        pydantic's JSON pass) is returned unchanged. Paths are **not**
+        normalized here — normalization happens once in
+        :attr:`effective_repo_roots` so roots and incoming paths share a single
+        normalizer.
+        """
+        if isinstance(value, list):
+            return value
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            return json.loads(text)
+        parts: list[str] = []
+        for segment in _ROOTS_SPLIT_RE.split(text):
+            segment = segment.strip()
+            if not segment:
+                continue
+            if os.pathsep in segment:
+                parts.extend(p.strip() for p in segment.split(os.pathsep) if p.strip())
+            else:
+                parts.append(segment)
+        return parts
+
     @property
     def dsn(self) -> str:
         """Return a ``postgresql://`` connection string built from DB fields."""
@@ -46,6 +112,22 @@ class Settings(BaseSettings):
             f"postgresql://{self.db_user}:{self.db_password}"
             f"@{self.db_host}:{self.db_port}/{self.db_name}"
         )
+
+    @property
+    def effective_repo_roots(self) -> list[str]:
+        """Return the merged, normalized, de-duplicated list of repo roots.
+
+        Combines the back-compat single :attr:`repo_root` (first, if set) with
+        :attr:`repo_roots`, normalizes each via :func:`_normalize_path`, and
+        drops duplicates while preserving order.
+        """
+        roots: list[str] = []
+        raw_roots = ([self.repo_root] if self.repo_root else []) + list(self.repo_roots)
+        for raw in raw_roots:
+            norm = _normalize_path(raw)
+            if norm and norm not in roots:
+                roots.append(norm)
+        return roots
 
 
 @lru_cache(maxsize=1)

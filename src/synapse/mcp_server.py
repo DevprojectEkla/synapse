@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from . import memory
-from .models import AddResult, Note
+from .models import AddResult, Note, NoteFreshness
 
 mcp = MCPServer("synapse")
 
@@ -29,10 +29,33 @@ def _note_dict(note: Note) -> dict[str, Any]:
     return note.model_dump(mode="json")
 
 
+def _freshness_dict(freshness: NoteFreshness | None) -> dict[str, Any] | None:
+    """Serialize a :class:`NoteFreshness` to a compact JSON-friendly dict."""
+    if freshness is None:
+        return None
+    return {
+        "state": freshness.state.value,
+        "stale_paths": list(freshness.stale_paths),
+        "sources": [
+            {
+                "repo": s.repo,
+                "rel_path": s.rel_path,
+                "state": s.state.value,
+                "hashed_at": s.hashed_at.isoformat() if s.hashed_at else None,
+            }
+            for s in freshness.sources
+        ],
+    }
+
+
 def _add_result_dict(result: AddResult) -> dict[str, Any]:
     """Serialize an :class:`AddResult`, flagging the near-duplicate case."""
     if result.created is not None:
-        return {"status": "created", "note": _note_dict(result.created)}
+        return {
+            "status": "created",
+            "note": _note_dict(result.created),
+            "sources": result.sources,
+        }
     return {
         "status": "near_duplicate",
         "near_duplicate_id": str(result.near_duplicate_id),
@@ -58,7 +81,12 @@ def memory_search(
     """
     results = memory.search(query, repos=repos, types=types, tags=tags, limit=limit)
     return [
-        {"note": _note_dict(r.note), "similarity": r.similarity} for r in results
+        {
+            "note": _note_dict(r.note),
+            "similarity": r.similarity,
+            "freshness": _freshness_dict(r.freshness),
+        }
+        for r in results
     ]
 
 
@@ -70,6 +98,7 @@ def memory_add(
     repos: list[str] | None = None,
     tags: list[str] | None = None,
     confidence: int = 3,
+    sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Store a durable, non-trivial piece of project knowledge.
 
@@ -79,6 +108,14 @@ def memory_add(
     reports ``status="near_duplicate"`` with the existing note id and a
     suggestion to update/link/deprecate it. On success ``status="created"`` and
     the new note is returned.
+
+    Optionally anchor the note to the code it describes with ``sources``: a list
+    of ``{"repo": "...", "rel_path": "..."}`` or ``{"path": "..."}`` entries.
+    synapse resolves each against the file index and computes its content
+    hash — you NEVER pass a hash. Each entry in the returned ``sources`` block
+    carries a ``resolved`` flag (``false`` means the file is not yet indexed, so
+    the note reads ``unknown`` until ``synapse index-repos`` / ``memory_verify``
+    picks it up). Run ``synapse index-repos`` first so paths resolve.
     """
     result = memory.add(
         type,
@@ -87,6 +124,7 @@ def memory_add(
         repos=repos or (),
         tags=tags or (),
         confidence=confidence,
+        sources=sources,
     )
     return _add_result_dict(result)
 
@@ -100,12 +138,19 @@ def memory_update(
     tags: list[str] | None = None,
     confidence: int | None = None,
     status: str | None = None,
+    sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Refine an existing note by id, changing only the provided fields.
 
     When ``title`` or ``content`` change the embedding is recomputed so future
     searches reflect the new text. ``updated_at`` and ``last_verified_at`` are
     bumped to now. Returns the updated note.
+
+    ``sources`` (file anchors, distinct from the note's stored provenance) is a
+    list of ``{"repo": "...", "rel_path": "..."}`` or ``{"path": "..."}``
+    entries; passing it **replaces** the note's entire source set, and passing
+    nothing leaves the set untouched. synapse computes every hash itself from
+    the file index — you never pass a hash.
     """
     fields: dict[str, Any] = {}
     if title is not None:
@@ -120,7 +165,7 @@ def memory_update(
         fields["confidence"] = confidence
     if status is not None:
         fields["status"] = status
-    note = memory.update(id, **fields)
+    note = memory.update(id, sources=sources, **fields)
     return _note_dict(note)
 
 
@@ -132,8 +177,11 @@ def memory_get_context(repo: str, limit: int = 50) -> list[dict[str, Any]]:
     active notes for that repo ordered by type, then confidence (high first),
     then most recently updated.
     """
-    notes = memory.get_context(repo, limit=limit)
-    return [_note_dict(n) for n in notes]
+    results = memory.get_context(repo, limit=limit)
+    return [
+        {**_note_dict(nwf.note), "freshness": _freshness_dict(nwf.freshness)}
+        for nwf in results
+    ]
 
 
 @mcp.tool()
@@ -177,6 +225,39 @@ def memory_stats() -> dict[str, Any]:
     unverified notes. Cheap to call for a quick health overview.
     """
     return memory.stats()
+
+
+@mcp.tool()
+def memory_locate(
+    query: str, repo: str | None = None, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Find files in the indexed repos by path/filename substring.
+
+    Use this to answer "where is X?" WITHOUT grepping the disk: it searches the
+    persistent file index built by ``synapse index-repos``. Matches ``query`` as
+    a case-insensitive substring of the relative path (so filename, directory,
+    or any path segment all match). Optionally restrict to one ``repo``. Returns
+    up to ``limit`` matches, each ``{repo, rel_path, abs_path}``, shortest
+    relative path first.
+    """
+    results = memory.locate(query, repo=repo, limit=limit)
+    return [r.model_dump(mode="json") for r in results]
+
+
+@mcp.tool()
+def memory_verify(id: str) -> dict[str, Any]:
+    """Re-confirm a note against the current code.
+
+    Re-resolves and re-hashes every source file of the note from the file index,
+    updates each source's stored hash + timestamp, and sets the note's
+    ``last_verified_at`` to now. Returns the note with refreshed freshness:
+    ``fresh`` if all sources resolved and match the just-captured hashes, or
+    ``unknown`` if some source files are missing from the index. Run
+    ``synapse index-repos`` first if files changed on disk. synapse computes the
+    hashes — you never pass a hash.
+    """
+    nwf = memory.verify(id)
+    return {**_note_dict(nwf.note), "freshness": _freshness_dict(nwf.freshness)}
 
 
 def run() -> None:

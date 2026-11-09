@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -76,11 +77,91 @@ class NoteLink(BaseModel):
     relation: str
 
 
+class Freshness(str, Enum):
+    """Read-time freshness of a note relative to its source files."""
+
+    FRESH = "fresh"
+    STALE = "stale"
+    UNKNOWN = "unknown"
+
+
+class IndexedFile(BaseModel):
+    """A file recorded in the repo index (mirrors a ``files`` row)."""
+
+    root: str
+    repo: str
+    rel_path: str
+    abs_path: str
+    content_hash: str
+    size: int
+    mtime: float
+    indexed_at: datetime
+
+
+class LocateResult(BaseModel):
+    """A file-index hit for ``memory_locate`` / ``synapse locate``."""
+
+    repo: str
+    rel_path: str
+    abs_path: str
+
+
+class NoteSource(BaseModel):
+    """A file a note is anchored to.
+
+    ``content_hash``/``hashed_at`` are captured at write or verify time and
+    stored; ``current_hash`` and ``state`` are filled at read time only and are
+    never persisted. ``content_hash is None`` means the source is
+    *resolvable-later* (its file was not in the index when the source was
+    recorded).
+    """
+
+    repo: str
+    rel_path: str
+    content_hash: str | None = None  # None => resolvable-later
+    hashed_at: datetime | None = None
+    current_hash: str | None = None  # filled at read time (not stored)
+    state: Freshness = Freshness.UNKNOWN  # per-source, computed at read time
+
+
+class NoteFreshness(BaseModel):
+    """Freshness envelope attached to a note in read results."""
+
+    state: Freshness
+    sources: list[NoteSource] = Field(default_factory=list)
+    stale_paths: list[str] = Field(default_factory=list)  # rel_paths that changed
+
+
+class SourceRef(BaseModel):
+    """A caller-supplied source on ``add``/``update``.
+
+    Either ``{repo, rel_path}`` (a direct index reference) or ``{path}`` (a
+    plain path resolved against the configured roots / index). synapse always
+    computes the hash itself — callers never supply one.
+    """
+
+    repo: str | None = None
+    rel_path: str | None = None
+    path: str | None = None  # convenience: resolved against the index
+
+
 class SearchResult(BaseModel):
-    """A note returned by semantic search, with its similarity score."""
+    """A note returned by semantic search, with its similarity score.
+
+    ``freshness`` is populated at read time from the note's sources (``None``
+    only if freshness was not computed).
+    """
 
     note: Note
     similarity: float
+    freshness: NoteFreshness | None = None
+
+
+class NoteWithFreshness(BaseModel):
+    """A note paired with its read-time freshness envelope."""
+
+    note: Note
+    freshness: NoteFreshness
 
 
 class AddResult(BaseModel):
@@ -95,3 +176,4 @@ class AddResult(BaseModel):
     near_duplicate_id: UUID | None = None
     similarity: float | None = None
     suggestion: str | None = None
+    sources: list[dict[str, Any]] = Field(default_factory=list)
