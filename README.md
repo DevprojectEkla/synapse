@@ -110,7 +110,7 @@ list of options.
 ## How Kiro uses it
 
 Kiro talks to synapse through the MCP server (`synapse serve-mcp`), which
-exposes seven tools:
+exposes nine tools:
 
 | Tool | Purpose |
 | --- | --- |

@@ -177,3 +177,107 @@ class AddResult(BaseModel):
     similarity: float | None = None
     suggestion: str | None = None
     sources: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class UsageEvent(BaseModel):
+    """One logged MCP tool call (one JSONL line in the usage log)."""
+
+    timestamp: str
+    tool: str
+    args_summary: dict[str, Any] = Field(default_factory=dict)
+    result_count: int | None = None
+    note_ids: list[str] = Field(default_factory=list)
+    latency_ms: float
+    ok: bool
+
+
+class EvalCase(BaseModel):
+    """A single retrieval eval case: a query and the note ids it should find."""
+
+    label: str = ""
+    query: str
+    expected: list[str] = Field(default_factory=list)
+
+
+class EvalDataset(BaseModel):
+    """A versioned collection of eval cases."""
+
+    version: str
+    cases: list[EvalCase] = Field(default_factory=list)
+
+
+class CaseResult(BaseModel):
+    """Per-case retrieval metrics for one eval run."""
+
+    label: str
+    query: str
+    expected: list[str]
+    retrieved: list[str]
+    precision_at_k: dict[int, float] = Field(default_factory=dict)
+    recall_at_k: dict[int, float] = Field(default_factory=dict)
+    mrr: float = 0.0
+    dataset_error: str | None = None
+
+
+class EvalAggregate(BaseModel):
+    """Aggregated retrieval metrics across all cases of a run."""
+
+    ks: list[int] = Field(default_factory=list)
+    precision_at_k: dict[int, float] = Field(default_factory=dict)
+    recall_at_k: dict[int, float] = Field(default_factory=dict)
+    mrr: float = 0.0
+    n_cases: int = 0
+    n_errors: int = 0
+    dataset_version: str
+
+
+class EvalRun(BaseModel):
+    """A full eval run: aggregate plus every per-case result."""
+
+    timestamp: str
+    aggregate: EvalAggregate
+    cases: list[CaseResult] = Field(default_factory=list)
+
+
+class ToolUsage(BaseModel):
+    """Per-tool usage stats inside a report."""
+
+    count: int = 0
+    latency_ms_median: float = 0.0
+    latency_ms_p95: float = 0.0
+
+
+class ReportUsage(BaseModel):
+    """Usage-log summary block of a report."""
+
+    total_calls: int = 0
+    per_tool: dict[str, ToolUsage] = Field(default_factory=dict)
+    search_hit_rate: float | None = None
+    skipped_log_lines: int = 0
+
+
+class ReportRetrieval(BaseModel):
+    """Retrieval-trend block of a report."""
+
+    latest: EvalAggregate | None = None
+    previous_timestamp: str | None = None
+    delta: dict[str, float] | None = None
+
+
+class ReportSources(BaseModel):
+    """Which log files backed a report and whether they existed."""
+
+    usage_log: str
+    usage_log_present: bool
+    history: str
+    history_present: bool
+
+
+class ReportData(BaseModel):
+    """Single source of truth backing both the report table and ``--json``."""
+
+    generated_at: str
+    window: str | None = None
+    usage: ReportUsage = Field(default_factory=ReportUsage)
+    retrieval: ReportRetrieval = Field(default_factory=ReportRetrieval)
+    sources: ReportSources

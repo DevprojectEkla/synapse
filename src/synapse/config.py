@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     index_max_file_bytes: int = 2_000_000  # SYNAPSE_INDEX_MAX_FILE_BYTES
     respect_gitignore: bool = True  # SYNAPSE_RESPECT_GITIGNORE
 
+    # --- Eval / usage tracking ---
+    usage_log_path: str | None = None  # SYNAPSE_USAGE_LOG_PATH
+    eval_history_path: str | None = None  # SYNAPSE_EVAL_HISTORY_PATH
+    usage_logging_enabled: bool = True  # SYNAPSE_USAGE_LOGGING_ENABLED
+
     @field_validator("repo_roots", mode="before")
     @classmethod
     def _parse_repo_roots(cls, value: object) -> object:

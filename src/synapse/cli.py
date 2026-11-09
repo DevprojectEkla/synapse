@@ -299,6 +299,158 @@ def stats() -> None:
     typer.echo(json.dumps(data, indent=2, sort_keys=True))
 
 
+@app.command("eval-run")
+def eval_run(
+    dataset: Path = typer.Option(
+        Path("eval/dataset.json"), "--dataset", help="Path to the eval dataset JSON."
+    ),
+    k: list[int] = typer.Option([1, 3, 5], "--k", help="k value for precision/recall (repeatable)."),
+    json_out: bool = typer.Option(False, "--json", help="Dump the full run as JSON."),
+    no_history: bool = typer.Option(False, "--no-history", help="Do not append to run history."),
+) -> None:
+    """Replay the eval dataset through read-only search and report retrieval metrics."""
+    from .eval import history as eval_history
+    from .eval.dataset import load_dataset
+    from .eval.harness import run_eval
+
+    ks = sorted(set(k)) or [1, 3, 5]
+
+    try:
+        ds = load_dataset(dataset)
+    except FileNotFoundError:
+        _fail(f"Dataset not found: {dataset}")
+    except (json.JSONDecodeError, ValueError) as exc:
+        _fail(f"Invalid dataset JSON in {dataset}: {exc}")
+
+    try:
+        run = run_eval(ds, ks)
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"{exc} (is the DB up? try `docker compose up -d`)")
+
+    if json_out:
+        typer.echo(json.dumps(run.model_dump(mode="json"), indent=2))
+    else:
+        for case in run.cases:
+            if case.dataset_error is not None:
+                typer.secho(
+                    f"[dataset error] {case.label or case.query}: {case.dataset_error}",
+                    fg=typer.colors.YELLOW,
+                )
+                continue
+            typer.secho(f"{case.label or case.query}", fg=typer.colors.CYAN)
+            pk = "  ".join(f"P@{kk}={case.precision_at_k[kk]:.3f}" for kk in ks)
+            rk = "  ".join(f"R@{kk}={case.recall_at_k[kk]:.3f}" for kk in ks)
+            typer.echo(f"    {pk}  MRR={case.mrr:.3f}")
+            typer.echo(f"    {rk}")
+        agg = run.aggregate
+        typer.secho(
+            f"\nAggregate (dataset {agg.dataset_version}, "
+            f"{agg.n_cases} scored, {agg.n_errors} errors):",
+            fg=typer.colors.GREEN,
+        )
+        pk = "  ".join(f"P@{kk}={agg.precision_at_k[kk]:.3f}" for kk in ks)
+        rk = "  ".join(f"R@{kk}={agg.recall_at_k[kk]:.3f}" for kk in ks)
+        typer.echo(f"    {pk}  MRR={agg.mrr:.3f}")
+        typer.echo(f"    {rk}")
+
+    if not no_history:
+        try:
+            eval_history.append_run(run)
+        except Exception as exc:  # noqa: BLE001
+            _fail(f"Failed to write run history: {exc}")
+
+
+@app.command("report")
+def report(
+    window: str = typer.Option("7d", "--window", help="Usage window, e.g. 7d / 24h / 30d."),
+    json_out: bool = typer.Option(False, "--json", help="Dump the full report as JSON."),
+) -> None:
+    """Summarize usage logging and retrieval-eval trends (read-only)."""
+    from datetime import datetime, timezone
+
+    from .eval import paths
+    from .eval.report import build_report
+
+    def _read_jsonl(path: Path) -> tuple[list[dict], int, bool]:
+        if not path.exists():
+            return [], 0, False
+        records: list[dict] = []
+        skipped = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                skipped += 1
+        return records, skipped, True
+
+    usage_path = paths.usage_log_path()
+    history_path = paths.eval_history_path()
+    usage_events, skipped, usage_present = _read_jsonl(usage_path)
+    history_records, _, history_present = _read_jsonl(history_path)
+
+    try:
+        data = build_report(
+            usage_events,
+            history_records,
+            window,
+            datetime.now(timezone.utc),
+            skipped_log_lines=skipped,
+            usage_log=str(usage_path),
+            usage_log_present=usage_present,
+            history=str(history_path),
+            history_present=history_present,
+        )
+    except ValueError as exc:
+        _fail(f"{exc}")
+
+    if json_out:
+        typer.echo(json.dumps(data.model_dump(mode="json"), indent=2))
+        return
+
+    typer.secho(
+        f"Usage (window {data.window}) — {data.usage.total_calls} call(s)",
+        fg=typer.colors.GREEN,
+    )
+    if data.usage.per_tool:
+        header = f"{'tool':<22} {'count':>6} {'median ms':>10} {'p95 ms':>10}"
+        typer.echo(header)
+        for tool in sorted(data.usage.per_tool):
+            t = data.usage.per_tool[tool]
+            typer.echo(f"{tool:<22} {t.count:>6} {t.latency_ms_median:>10.1f} {t.latency_ms_p95:>10.1f}")
+    else:
+        typer.echo("    No usage logged yet.")
+    if data.usage.search_hit_rate is not None:
+        typer.echo(f"    search hit rate: {data.usage.search_hit_rate:.3f}")
+    if data.usage.skipped_log_lines:
+        typer.secho(
+            f"    skipped {data.usage.skipped_log_lines} unparseable log line(s).",
+            fg=typer.colors.YELLOW,
+        )
+
+    typer.secho("\nRetrieval", fg=typer.colors.GREEN)
+    if data.retrieval.latest is None:
+        typer.echo("    No eval runs yet.")
+    else:
+        agg = data.retrieval.latest
+        typer.echo(f"    dataset {agg.dataset_version}, {agg.n_cases} scored, {agg.n_errors} errors")
+        pk = "  ".join(f"P@{kk}={agg.precision_at_k.get(kk, 0.0):.3f}" for kk in agg.ks)
+        rk = "  ".join(f"R@{kk}={agg.recall_at_k.get(kk, 0.0):.3f}" for kk in agg.ks)
+        typer.echo(f"    {pk}  MRR={agg.mrr:.3f}")
+        typer.echo(f"    {rk}")
+        if data.retrieval.delta is not None:
+            parts = "  ".join(f"{name}={value:+.3f}" for name, value in sorted(data.retrieval.delta.items()))
+            typer.echo(f"    delta vs {data.retrieval.previous_timestamp}: {parts}")
+        else:
+            typer.echo("    (only one run; no delta yet)")
+
+    typer.secho("\nSources", fg=typer.colors.CYAN)
+    typer.echo(f"    usage log: {data.sources.usage_log} (present={data.sources.usage_log_present})")
+    typer.echo(f"    history:   {data.sources.history} (present={data.sources.history_present})")
+
+
 @app.command("export")
 def export(
     out: Optional[Path] = typer.Option(

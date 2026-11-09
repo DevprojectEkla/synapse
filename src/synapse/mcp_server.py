@@ -260,6 +260,14 @@ def memory_verify(id: str) -> dict[str, Any]:
     return {**_note_dict(nwf.note), "freshness": _freshness_dict(nwf.freshness)}
 
 
+try:
+    from . import mcp_log
+
+    mcp_log.install(mcp)
+except Exception:
+    pass
+
+
 def run() -> None:
     """Run the MCP server over stdio (entry point for ``synapse serve-mcp``)."""
     mcp.run(transport="stdio")

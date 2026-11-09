@@ -1,0 +1,30 @@
+{
+  "version": "2026.11.09",
+  "cases": [
+    {
+      "label": "eval scope/requirements",
+      "query": "what is the scope and requirements of the synapse eval tracking tool",
+      "expected": ["b287100b-726c-43e9-b010-910f6e44128d"]
+    },
+    {
+      "label": "repo relocation",
+      "query": "where does the synapse project live and how was it relocated",
+      "expected": ["399b3ede-8bf8-4527-8725-85349acfed42"]
+    },
+    {
+      "label": "rel_path relative to root gotcha",
+      "query": "is a note source rel_path relative to the repo or to the configured root",
+      "expected": ["e828f795-3d30-4e05-87b8-16836da187d8"]
+    },
+    {
+      "label": "code architecture orientation",
+      "query": "how is the synapse codebase layered and what are the main modules",
+      "expected": ["4abd7b25-361b-466e-81d1-4bff54840434"]
+    },
+    {
+      "label": "how to run/verify file-index",
+      "query": "how do I run and verify the synapse file index",
+      "expected": ["3d4d78bf-eb92-439c-b95f-05fecefa8187"]
+    }
+  ]
+}

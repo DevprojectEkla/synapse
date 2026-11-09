@@ -1,7 +1,7 @@
 """Shared pytest fixtures.
 
 Integration tests run against a THROWAWAY database (never the live
-``synapse-db`` 90-note DB). The ``throwaway_db`` fixture creates a fresh
+``synapse-db``, which holds ~192 active notes). The ``throwaway_db`` fixture creates a fresh
 database named ``synapse_test`` on the same server, runs ``init_db`` against
 it, yields a connection, and drops it on teardown. Tests that need the DB are
 skipped cleanly when the server is unreachable.
