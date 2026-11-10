@@ -23,3 +23,5 @@ __pycache__/
 # Eval runtime logs (source: eval/dataset.json + eval/README.md only)
 eval/usage.jsonl
 eval/history.jsonl
+.agents/
+.worktrees/

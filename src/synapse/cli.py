@@ -360,6 +360,170 @@ def eval_run(
             _fail(f"Failed to write run history: {exc}")
 
 
+PICK_LIMIT = 10
+
+
+def _interactive_pick(query: str) -> list[str]:
+    """Run a read-only search and let the user pick expected ids by number."""
+    from . import memory
+    from .eval import authoring
+
+    try:
+        results = memory.search(query, limit=PICK_LIMIT)
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"{exc} (is the DB up? try `docker compose up -d`)")
+
+    if not results:
+        typer.echo("No search results for this query.")
+        return []
+
+    for rank, r in enumerate(results, start=1):
+        note = r.note
+        typer.secho(
+            f"  {rank}. [{r.similarity:.3f}] {note.type.value}  {note.title}",
+            fg=typer.colors.CYAN,
+        )
+        typer.echo(f"      id={note.id}")
+
+    for _ in range(3):
+        raw = typer.prompt("Pick number(s)")
+        tokens = [t for t in raw.replace(",", " ").split() if t]
+        try:
+            ranks = [int(t) for t in tokens]
+        except ValueError:
+            typer.secho("Enter number(s) from the list.", fg=typer.colors.YELLOW, err=True)
+            continue
+        if not ranks or any(r < 1 or r > len(results) for r in ranks):
+            typer.secho("Out-of-range selection.", fg=typer.colors.YELLOW, err=True)
+            continue
+        picked = [str(results[r - 1].note.id) for r in ranks]
+        return authoring.dedupe_preserve_order(picked)
+
+    return []
+
+
+@app.command("eval-add")
+def eval_add(
+    query: str = typer.Option(..., "--query", help="Natural-language query for the case."),
+    expect: list[str] = typer.Option([], "--expect", help="Expected note id (repeatable)."),
+    pick: bool = typer.Option(False, "--pick", help="Pick expected notes from live search results."),
+    label: str = typer.Option("", "--label", help="Short label (derived from the query if omitted)."),
+    dataset: Path = typer.Option(
+        Path("eval/dataset.json"), "--dataset", help="Path to the eval dataset JSON."
+    ),
+) -> None:
+    """Append one case to the eval dataset (expected ids via --expect or --pick)."""
+    from . import memory
+    from .eval import authoring
+    from .eval.dataset import load_dataset
+
+    if bool(expect) == pick:
+        _fail("provide exactly one of --expect or --pick")
+
+    if expect:
+        expected = authoring.dedupe_preserve_order(expect)
+    else:
+        expected = _interactive_pick(query)
+
+    chosen = label.strip() or authoring.derive_label(query)
+    if not chosen:
+        chosen = typer.prompt("Label").strip()
+    if not chosen:
+        _fail("a label is required")
+
+    try:
+        case = authoring.build_case(query, expected, chosen)
+    except authoring.AuthoringError as exc:
+        _fail(str(exc))
+
+    try:
+        ds = load_dataset(dataset)
+    except FileNotFoundError:
+        _fail(f"Dataset not found: {dataset}")
+    except (json.JSONDecodeError, ValueError) as exc:
+        _fail(f"Invalid dataset JSON in {dataset}: {exc}")
+
+    if authoring.query_exists(ds, query):
+        typer.secho(
+            "warning: a case with this query already exists",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
+    if expect:
+        try:
+            results = memory.search(query, limit=PICK_LIMIT)
+            hit_ids = {str(r.note.id) for r in results}
+            for eid in expected:
+                if eid not in hit_ids:
+                    typer.secho(
+                        f"warning: expected id {eid} is not in the top {PICK_LIMIT} "
+                        "search hits for this query",
+                        fg=typer.colors.YELLOW,
+                        err=True,
+                    )
+        except Exception:  # noqa: BLE001
+            typer.secho(
+                "note: skipping expected-id check (DB unreachable)",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+
+    try:
+        result = authoring.append_case(dataset, case)
+    except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError) as exc:
+        _fail(str(exc))
+
+    typer.secho("Added case:", fg=typer.colors.GREEN)
+    typer.echo(f"    label={case.label}")
+    typer.echo(f"    query={case.query}")
+    typer.echo(f"    expected={', '.join(case.expected)}")
+    typer.echo(f"    version={result.version}")
+
+
+@app.command("eval-suggest")
+def eval_suggest(
+    limit: int = typer.Option(10, "--limit", min=1, help="Max suggestions to show."),
+    json_out: bool = typer.Option(False, "--json", help="Emit suggestions as JSON."),
+    dataset: Path = typer.Option(
+        Path("eval/dataset.json"),
+        "--dataset",
+        help="Dataset used to exclude already-covered queries.",
+    ),
+) -> None:
+    """Rank past usage queries worth a dataset case (zero-result misses first)."""
+    from .eval import suggest, usagelog
+    from .eval.dataset import load_dataset
+    from .models import EvalDataset
+
+    events = usagelog.read_events()
+    if not events:
+        typer.echo("No usage logged yet.")
+        return
+
+    try:
+        ds = load_dataset(dataset)
+    except FileNotFoundError:
+        ds = EvalDataset(version="", cases=[])
+
+    suggestions = suggest.rank_suggestions(events, ds, limit=limit)
+
+    if json_out:
+        typer.echo(json.dumps(suggestions, indent=2))
+        return
+
+    if not suggestions:
+        typer.echo("No suggestions: every logged query is already covered.")
+        return
+
+    for s in suggestions:
+        typer.secho(s["query"], fg=typer.colors.CYAN)
+        typer.echo(
+            f"    {s['reason']}  count={s['count']}  last_seen={s['last_seen']}"
+        )
+        typer.echo(f'    synapse eval-add --query "{s["query"]}" --pick')
+
+
 @app.command("report")
 def report(
     window: str = typer.Option("7d", "--window", help="Usage window, e.g. 7d / 24h / 30d."),
