@@ -54,11 +54,47 @@ def init_db() -> None:
 
 
 @app.command("serve-mcp")
-def serve_mcp() -> None:
-    """Run the MCP stdio server (used by Kiro)."""
-    from . import mcp_server
+def serve_mcp(
+    transport: str = typer.Option("stdio", "--transport", help="stdio (one process per client, e.g. Kiro) or http (shared daemon)."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Address to listen on (http only)."),
+    port: int = typer.Option(8765, "--port", help="Port to listen on (http only)."),
+    allow_remote: bool = typer.Option(False, "--allow-remote", help="Allow a non-loopback host. There is NO authentication."),
+) -> None:
+    """Run the MCP server: over stdio (used by Kiro) or as a shared HTTP daemon."""
+    from . import mcp_server, service
 
-    mcp_server.run()
+    if transport not in ("stdio", "http"):
+        typer.secho("--transport must be stdio or http.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    if transport == "http" and not service.is_loopback(host) and not allow_remote:
+        typer.secho(
+            f"Refusing to listen on {host}: the server has no authentication, anyone who can reach it could read "
+            "and edit the memory. Use 127.0.0.1, or pass --allow-remote if you know what you are doing.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(2)
+    mcp_server.run(transport, host, port)
+
+
+@app.command("install-service")
+def install_service(
+    host: str = typer.Option("127.0.0.1", "--host", help="Address the daemon listens on."),
+    port: int = typer.Option(8765, "--port", help="Port the daemon listens on."),
+    directory: Path = typer.Option(Path.cwd(), "--directory", help="Folder holding the .env settings (default: here)."),
+    no_start: bool = typer.Option(False, "--no-start", help="Only write the unit, do not enable and start it."),
+) -> None:
+    """Install the MCP server as a systemd user service shared by Kiro and any other MCP client."""
+    from . import service
+
+    if not service.is_loopback(host):
+        typer.secho("Only loopback addresses are supported by install-service (no authentication).", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    path = service.install(directory.resolve(), host, port, start=not no_start)
+    typer.secho(f"Unit written: {path}", fg=typer.colors.GREEN)
+    typer.echo(f"Clients connect to http://{host}:{port}/mcp")
+    if no_start:
+        typer.echo("Start it with: systemctl --user enable --now synapse-mcp")
 
 
 @app.command("add")

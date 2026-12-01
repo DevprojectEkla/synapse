@@ -2,6 +2,7 @@ services:
   db:
     image: pgvector/pgvector:pg16
     container_name: synapse-db
+    restart: unless-stopped  # the daemon needs the database after a reboot
     environment:
       POSTGRES_DB: synapse
       POSTGRES_USER: synapse

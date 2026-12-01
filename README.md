@@ -133,6 +133,24 @@ exploring a repo from scratch, and to call `memory_add` whenever it learns a
 durable, non-trivial fact. The read-only tools (`memory_search`,
 `memory_get_context`, `memory_stats`) are safe to auto-approve.
 
+## Run it as a daemon (shared by Kiro and other MCP clients)
+
+Over stdio every client starts its own server and loads the embedding model each time. As a daemon, one process
+serves all of them over local HTTP:
+
+```bash
+docker compose up -d                  # the database (restarts by itself after a reboot)
+uv run synapse install-service        # writes ~/.config/systemd/user/synapse-mcp.service, enables and starts it
+systemctl --user status synapse-mcp   # logs: journalctl --user -u synapse-mcp
+```
+
+Clients then connect to `http://127.0.0.1:8765/mcp` (streamable HTTP; `--port` to change it). The unit runs from the
+folder holding your `.env`, which is where the `SYNAPSE_*` settings are read. `synapse serve-mcp --transport http`
+runs the same server in the foreground. stdio remains the default, so existing Kiro setups keep working.
+
+There is **no authentication**: the server only listens on loopback, and refuses any other address unless
+`--allow-remote` is passed explicitly. Any process of your user session can reach it.
+
 ## Import recomputes embeddings
 
 `synapse import` does **not** trust any stored vectors. It recomputes each

@@ -268,9 +268,15 @@ except Exception:
     pass
 
 
-def run() -> None:
-    """Run the MCP server over stdio (entry point for ``synapse serve-mcp``)."""
-    mcp.run(transport="stdio")
+def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
+    """Run the MCP server (entry point for ``synapse serve-mcp``).
+
+    ``stdio``: one private process per client (Kiro). ``http``: a shared daemon speaking streamable HTTP at
+    ``http://<host>:<port>/mcp``, for several clients at once."""
+    if transport == "http":
+        mcp.run(transport="streamable-http", host=host, port=port)
+    else:
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":  # pragma: no cover
