@@ -59,9 +59,14 @@ def serve_mcp(
     host: str = typer.Option("127.0.0.1", "--host", help="Address to listen on (http only)."),
     port: int = typer.Option(8765, "--port", help="Port to listen on (http only)."),
     allow_remote: bool = typer.Option(False, "--allow-remote", help="Allow a non-loopback host. There is NO authentication."),
+    directory: Optional[Path] = typer.Option(None, "--directory", help="Folder holding the .env settings (default: the current one)."),
+    log_file: Optional[Path] = typer.Option(None, "--log-file", help="Append the server's output to this file (for services without a console)."),
 ) -> None:
     """Run the MCP server: over stdio (used by Kiro) or as a shared HTTP daemon."""
-    from . import mcp_server, service
+    import os
+    import sys
+
+    from . import config, mcp_server, service
 
     if transport not in ("stdio", "http"):
         typer.secho("--transport must be stdio or http.", fg=typer.colors.RED, err=True)
@@ -74,6 +79,16 @@ def serve_mcp(
             err=True,
         )
         raise typer.Exit(2)
+    if directory is not None:
+        if not directory.is_dir():
+            typer.secho(f"--directory: {directory} is not a folder.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(2)
+        os.chdir(directory)  # settings are read from `.env` in the working directory
+        config.get_settings.cache_clear()
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        # Services started without a console (Windows pythonw, launchd) have nowhere to print.
+        sys.stdout = sys.stderr = log_file.open("a", buffering=1, encoding="utf-8")
     mcp_server.run(transport, host, port)
 
 
@@ -82,19 +97,34 @@ def install_service(
     host: str = typer.Option("127.0.0.1", "--host", help="Address the daemon listens on."),
     port: int = typer.Option(8765, "--port", help="Port the daemon listens on."),
     directory: Path = typer.Option(Path.cwd(), "--directory", help="Folder holding the .env settings (default: here)."),
-    no_start: bool = typer.Option(False, "--no-start", help="Only write the unit, do not enable and start it."),
+    no_start: bool = typer.Option(False, "--no-start", help="Only write the service definition, do not register and start it."),
 ) -> None:
-    """Install the MCP server as a systemd user service shared by Kiro and any other MCP client."""
+    """Install the MCP server as a user service shared by Kiro and any other MCP client.
+
+    Linux: systemd user unit. macOS: launchd LaunchAgent. Windows: Task Scheduler task at logon.
+    """
     from . import service
 
     if not service.is_loopback(host):
         typer.secho("Only loopback addresses are supported by install-service (no authentication).", fg=typer.colors.RED, err=True)
         raise typer.Exit(2)
+    kind = service.platform_kind()
     path = service.install(directory.resolve(), host, port, start=not no_start)
-    typer.secho(f"Unit written: {path}", fg=typer.colors.GREEN)
+    typer.secho(f"Service definition written ({kind}): {path}", fg=typer.colors.GREEN)
     typer.echo(f"Clients connect to http://{host}:{port}/mcp")
+    log = service.log_path()
+    typer.echo(f"Log: {log}" if log else "Log: journalctl --user -u synapse-mcp")
     if no_start:
-        typer.echo("Start it with: systemctl --user enable --now synapse-mcp")
+        typer.echo(f"Start it with: {service.manual_start_hint(kind, path)}")
+
+
+@app.command("uninstall-service")
+def uninstall_service() -> None:
+    """Stop the shared MCP daemon and remove its service definition (the database is left alone)."""
+    from . import service
+
+    path = service.uninstall()
+    typer.secho(f"Service removed: {path}", fg=typer.colors.GREEN)
 
 
 @app.command("add")

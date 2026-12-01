@@ -136,17 +136,29 @@ durable, non-trivial fact. The read-only tools (`memory_search`,
 ## Run it as a daemon (shared by Kiro and other MCP clients)
 
 Over stdio every client starts its own server and loads the embedding model each time. As a daemon, one process
-serves all of them over local HTTP:
+serves all of them over local HTTP. The same commands work on Linux, macOS and Windows:
 
 ```bash
-docker compose up -d                  # the database (restarts by itself after a reboot)
-uv run synapse install-service        # writes ~/.config/systemd/user/synapse-mcp.service, enables and starts it
-systemctl --user status synapse-mcp   # logs: journalctl --user -u synapse-mcp
+docker compose up -d                  # the database (restarts by itself: restart: unless-stopped)
+uv tool install git+https://github.com/DevprojectEkla/synapse
+synapse init-db                       # new database only: creates the schema
+synapse install-service --directory <folder holding your .env>
+synapse uninstall-service             # stops the daemon and removes its definition (the database is left alone)
 ```
 
-Clients then connect to `http://127.0.0.1:8765/mcp` (streamable HTTP; `--port` to change it). The unit runs from the
-folder holding your `.env`, which is where the `SYNAPSE_*` settings are read. `synapse serve-mcp --transport http`
-runs the same server in the foreground. stdio remains the default, so existing Kiro setups keep working.
+`install-service` writes a user-level definition (no admin rights), registers it and starts it at every login:
+
+| OS | Service | Definition | Log |
+| --- | --- | --- | --- |
+| Linux | systemd user unit `synapse-mcp.service` | `~/.config/systemd/user/` | `journalctl --user -u synapse-mcp` |
+| macOS | launchd LaunchAgent `com.devprojectekla.synapse-mcp` | `~/Library/LaunchAgents/` | `~/Library/Logs/synapse-mcp.log` |
+| Windows | Task Scheduler task `Synapse MCP` (at logon, `pythonw`, no console window) | `%LOCALAPPDATA%\synapse\` | `%LOCALAPPDATA%\synapse\synapse-mcp.log` |
+
+Clients then connect to `http://127.0.0.1:8765/mcp` (streamable HTTP; `--port` to change it). `--directory` is where
+`.env` is read from (the service and `synapse serve-mcp --directory` both honour it, on every OS). `--no-start` only
+writes the definition and prints the command that registers it. `synapse serve-mcp --transport http` runs the same
+server in the foreground; `--log-file` sends its output to a file. stdio remains the default, so existing Kiro setups
+keep working.
 
 There is **no authentication**: the server only listens on loopback, and refuses any other address unless
 `--allow-remote` is passed explicitly. Any process of your user session can reach it.
