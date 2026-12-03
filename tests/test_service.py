@@ -67,6 +67,7 @@ def test_the_unit_runs_the_http_server_from_the_settings_folder():
 
 
 def test_install_service_writes_the_unit_and_starts_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(service.sys, "platform", "linux")  # systemd: elsewhere it wrote to the real LaunchAgents
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     commands = []
     monkeypatch.setattr(service.subprocess, "run", lambda argv, **kw: commands.append(argv))
@@ -80,6 +81,7 @@ def test_install_service_writes_the_unit_and_starts_it(monkeypatch, tmp_path):
 
 
 def test_install_service_can_only_write_the_unit(monkeypatch, tmp_path):
+    monkeypatch.setattr(service.sys, "platform", "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     commands = []
     monkeypatch.setattr(service.subprocess, "run", lambda argv, **kw: commands.append(argv))
