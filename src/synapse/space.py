@@ -27,7 +27,7 @@ from typing import Any
 
 import psycopg
 
-from .config import get_settings
+from .config import _normalize_path, get_settings
 
 UNASSIGNED = ""
 
@@ -41,6 +41,7 @@ class Entry:
 @dataclass(frozen=True)
 class Scope:
     entries: tuple[Entry, ...] = ()
+    readable: tuple[str, ...] = ()  # extra spaces read only (SYNAPSE_READ_SPACES), never written
 
     @property
     def unscoped(self) -> bool:
@@ -60,7 +61,15 @@ class Scope:
         return self.entries[0].repo if self.entries else None
 
     def clause(self, space_col: str = "space", repos_col: str = "repos") -> tuple[str, list[Any]]:
-        """A SQL condition (and its parameters) true for the notes this scope may see."""
+        """A SQL condition (and its parameters) true for the notes this scope may READ: its own spaces and the
+        read-only ones."""
+        clause, params = self.write_clause(space_col, repos_col)
+        if self.unscoped or not self.readable:
+            return clause, params
+        return f"({clause} OR {space_col} = ANY(%s))", [*params, list(self.readable)]
+
+    def write_clause(self, space_col: str = "space", repos_col: str = "repos") -> tuple[str, list[Any]]:
+        """The notes this scope may WRITE (update, link, deprecate, verify): its own spaces only."""
         if self.unscoped:
             return "TRUE", []
         parts, params = [], []
@@ -74,7 +83,7 @@ class Scope:
         return "(" + " OR ".join(parts) + ")", params
 
     def file_clause(self, root_col: str = "root", repo_col: str = "repo") -> tuple[str, list[Any]]:
-        """The same confinement for the file index (``files.root`` is a space)."""
+        """The same confinement for the file index (``files.root`` is a space), read-only spaces included."""
         if self.unscoped:
             return "TRUE", []
         parts, params = [], []
@@ -85,11 +94,15 @@ class Scope:
             else:
                 parts.append(f"({root_col} = %s AND {repo_col} = %s)")
                 params.extend([e.space, e.repo])
+        if self.readable:
+            parts.append(f"{root_col} = ANY(%s)")
+            params.append(list(self.readable))
         return "(" + " OR ".join(parts) + ")", params
 
 
-def resolve(roots: list[str], known: set[str]) -> Scope:
-    """Pure resolution of configured roots against the known spaces (see the module docstring)."""
+def resolve(roots: list[str], known: set[str], read_spaces: list[str] | None = None) -> Scope:
+    """Pure resolution of configured roots against the known spaces (see the module docstring). ``read_spaces``
+    are whole spaces read in addition (a space that is also written stays writable)."""
     entries: list[Entry] = []
     for root in roots:
         if root in known:
@@ -104,7 +117,9 @@ def resolve(roots: list[str], known: set[str]) -> Scope:
                 entry = Entry(root)
         if entry not in entries:
             entries.append(entry)
-    return Scope(tuple(entries))
+    own = {e.space for e in entries if e.repo is None}
+    readable = tuple(dict.fromkeys(s for s in (read_spaces or []) if s not in own))
+    return Scope(tuple(entries), readable if entries else ())
 
 
 _cache: dict[tuple[str, ...], Scope] = {}
@@ -112,19 +127,22 @@ _cache: dict[tuple[str, ...], Scope] = {}
 
 def current(cur: psycopg.Cursor | None = None) -> Scope:
     """The scope of this process, resolved once per set of roots (spaces do not move while it runs)."""
-    roots = tuple(get_settings().effective_repo_roots)
+    settings = get_settings()
+    roots = tuple(settings.effective_repo_roots)
     if not roots:
         return Scope()
-    if roots in _cache:
-        return _cache[roots]
+    read_spaces = tuple(_normalize_path(s) for s in settings.read_spaces)
+    key = (*roots, "\0read", *read_spaces)
+    if key in _cache:
+        return _cache[key]
     if cur is None:  # resolution needs the database; callers inside a transaction pass their cursor
         from . import db
 
         with db.connect() as conn, conn.cursor() as c:
-            scope = resolve(list(roots), _known_spaces(c))
+            scope = resolve(list(roots), _known_spaces(c), list(read_spaces))
     else:
-        scope = resolve(list(roots), _known_spaces(cur))
-    _cache[roots] = scope
+        scope = resolve(list(roots), _known_spaces(cur), list(read_spaces))
+    _cache[key] = scope
     return scope
 
 

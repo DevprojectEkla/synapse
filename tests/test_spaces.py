@@ -200,3 +200,71 @@ def _tool_names(env_extra: dict[str, str]) -> set[str]:
 def test_memory_search_all_does_not_exist_unless_the_client_opts_in():
     assert "memory_search_all" not in _tool_names({"SYNAPSE_CROSS_SPACE": "off"})
     assert "memory_search_all" in _tool_names({"SYNAPSE_CROSS_SPACE": "on"})
+
+
+# --------------------------------------------------------------------------- read-only shared spaces
+def test_resolution_keeps_read_spaces_apart_from_written_ones():
+    scope = space.resolve(["/w"], {"/w", "/shared"}, ["/shared", "/w", "/shared"])
+    assert scope.readable == ("/shared",)  # its own space is written, not "read only"
+    clause, params = scope.clause()
+    assert clause == "((space = %s) OR space = ANY(%s))" and params == ["/w", ["/shared"]]
+    assert scope.write_clause() == ("(space = %s)", ["/w"])
+    assert space.resolve([], set(), ["/shared"]).readable == ()  # the unscoped CLI already sees everything
+
+
+@pytest.fixture()
+def shared(spaces, tmp_path, monkeypatch, throwaway_db):
+    """A third root, `shared`, readable by the others when listed in SYNAPSE_READ_SPACES."""
+    work, perso, become = spaces
+    shared_root = tmp_path / "shared"
+    (shared_root / "app").mkdir(parents=True)
+    settings = get_settings()
+
+    def become_reading(roots, read=()):
+        monkeypatch.setattr(settings, "read_spaces", [str(r) for r in read], raising=False)
+        become(*roots)
+
+    become_reading([shared_root])
+    note = _add("shared convention", "every service logs json lines to stdout", throwaway_db)
+    yield work, perso, shared_root, note, become_reading
+    monkeypatch.setattr(settings, "read_spaces", [], raising=False)
+
+
+def test_a_read_space_is_found_with_its_provenance(shared, throwaway_db):
+    work, perso, shared_root, note, become_reading = shared
+    become_reading([perso], read=[shared_root])
+    [hit] = [r for r in memory.search("services log json stdout", conn=throwaway_db) if r.note.id == note.id]
+    assert hit.note.space == _normalize_path(str(shared_root))
+    assert [n.note.id for n in memory.get_notes([note.id], conn=throwaway_db)] == [note.id]
+    assert memory.get_note(note.id, conn=throwaway_db).note.title == "shared convention"
+    stats = memory.stats(conn=throwaway_db)
+    assert stats["read_spaces"] == [_normalize_path(str(shared_root))] and stats["total"] == 1
+
+
+def test_a_read_space_cannot_be_written_and_says_so(shared, throwaway_db):
+    work, perso, shared_root, note, become_reading = shared
+    become_reading([perso], read=[shared_root])
+    mine = _add("perso logging", "the perso app logs to a file", throwaway_db)
+    for attempt in (
+        lambda: memory.update(note.id, conn=throwaway_db, title="edited from perso"),
+        lambda: memory.deprecate(note.id, reason="nope", conn=throwaway_db),
+        lambda: memory.link(mine.id, note.id, "relates", conn=throwaway_db),
+        lambda: memory.verify(note.id, conn=throwaway_db),
+    ):
+        with pytest.raises(ValueError, match="read only"):
+            attempt()
+    throwaway_db.rollback()
+    assert mine.space == _normalize_path(str(perso))  # new notes still go to the process's own space
+
+
+def test_a_space_that_is_not_listed_stays_invisible(shared, throwaway_db):
+    work, perso, shared_root, note, become_reading = shared
+    become_reading([work])  # no SYNAPSE_READ_SPACES
+    assert memory.get_notes([note.id], conn=throwaway_db) == []
+    with pytest.raises(ValueError, match="not found"):
+        memory.update(note.id, conn=throwaway_db, title="x")
+    throwaway_db.rollback()
+    become_reading([perso], read=[shared_root])
+    theirs = _add("perso only", "a perso secret", throwaway_db)
+    become_reading([work], read=[shared_root])  # reading `shared` does not open `perso`
+    assert memory.get_notes([theirs.id], conn=throwaway_db) == []
