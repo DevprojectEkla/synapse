@@ -14,7 +14,8 @@ and ``run()`` signature are otherwise unchanged, so this module targets the 2.x
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Callable
 
 from mcp.server.mcpserver import MCPServer
 
@@ -22,6 +23,64 @@ from . import memory
 from .models import AddResult, Note, NoteFreshness
 
 mcp = MCPServer("synapse")
+
+
+# Response-size controls. Large tool results get dropped by MCP clients, which
+# then fall back to scanning the repo -- defeating the point of synapse. So
+# list-returning tools are compact by default and capped by a character budget.
+SUMMARY_CHARS = 300
+DEFAULT_MAX_CHARS = 12000
+
+
+def _compact_note_dict(note: Note) -> dict[str, Any]:
+    """Serialize a note with its content truncated to ``SUMMARY_CHARS``."""
+    d = _note_dict(note)
+    content = d.get("content") or ""
+    if len(content) > SUMMARY_CHARS:
+        d["content"] = content[:SUMMARY_CHARS].rstrip() + (
+            f"... [truncated, {len(content)} chars; call memory_get with this id]"
+        )
+        d["content_truncated"] = True
+    return d
+
+
+def _compact_freshness(freshness: NoteFreshness | None) -> dict[str, Any] | None:
+    """Freshness without the per-source list (state + stale paths only)."""
+    if freshness is None:
+        return None
+    return {"state": freshness.state.value, "stale_paths": list(freshness.stale_paths)}
+
+
+def _apply_budget(
+    items: list[dict[str, Any]], max_chars: int
+) -> list[dict[str, Any]]:
+    """Keep leading items while their JSON size fits ``max_chars``.
+
+    Always keeps at least one item. When items are dropped, a trailing marker
+    ``{"truncated": true, "omitted": n, "hint": ...}`` is appended.
+    """
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for item in items:
+        size = len(json.dumps(item, default=str))
+        if kept and used + size > max_chars:
+            break
+        kept.append(item)
+        used += size
+    omitted = len(items) - len(kept)
+    if omitted:
+        kept.append(
+            {
+                "truncated": True,
+                "omitted": omitted,
+                "hint": (
+                    "Response size cap reached. Narrow the query (repos/types/"
+                    "tags/limit), raise max_chars, or fetch specific notes with "
+                    "memory_get."
+                ),
+            }
+        )
+    return kept
 
 
 def _note_dict(note: Note) -> dict[str, Any]:
@@ -71,6 +130,8 @@ def memory_search(
     types: list[str] | None = None,
     tags: list[str] | None = None,
     limit: int = 10,
+    detail: str = "summary",
+    max_chars: int = DEFAULT_MAX_CHARS,
 ) -> list[dict[str, Any]]:
     """Semantically search stored project knowledge.
 
@@ -78,16 +139,27 @@ def memory_search(
     previous sessions. Returns the most relevant active notes ordered by cosine
     similarity, each with a ``similarity`` score in ``[0, 1]``. Optionally
     filter by ``repos`` and/or ``tags`` (array overlap) and by note ``types``.
+
+    Output is compact by default (``detail="summary"``: content truncated to a
+    short excerpt, freshness reduced to state + stale paths) and capped at
+    ``max_chars`` characters so the response is never dropped by the client.
+    Use ``memory_get`` with a note id for the full content, or pass
+    ``detail="full"``. A trailing ``{"truncated": true}`` item means results
+    were cut by the size cap.
     """
     results = memory.search(query, repos=repos, types=types, tags=tags, limit=limit)
-    return [
+    full = detail == "full"
+    note_fn: Callable[[Note], dict[str, Any]] = _note_dict if full else _compact_note_dict
+    fresh_fn = _freshness_dict if full else _compact_freshness
+    items = [
         {
-            "note": _note_dict(r.note),
+            "note": note_fn(r.note),
             "similarity": r.similarity,
-            "freshness": _freshness_dict(r.freshness),
+            "freshness": fresh_fn(r.freshness),
         }
         for r in results
     ]
+    return _apply_budget(items, max_chars)
 
 
 @mcp.tool()
@@ -170,17 +242,43 @@ def memory_update(
 
 
 @mcp.tool()
-def memory_get_context(repo: str, limit: int = 50) -> list[dict[str, Any]]:
+def memory_get_context(
+    repo: str,
+    limit: int = 20,
+    detail: str = "summary",
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> list[dict[str, Any]]:
     """Load the active knowledge base for a single repo.
 
     Call this when starting work on ``repo`` to recover prior context. Returns
     active notes for that repo ordered by type, then confidence (high first),
     then most recently updated.
+
+    Output is compact by default (``detail="summary"``: content truncated to a
+    short excerpt) and capped at ``max_chars`` characters so it is never
+    dropped by the client. Expand individual notes with ``memory_get``; a
+    trailing ``{"truncated": true}`` item means results were cut by the cap.
     """
     results = memory.get_context(repo, limit=limit)
+    full = detail == "full"
+    note_fn: Callable[[Note], dict[str, Any]] = _note_dict if full else _compact_note_dict
+    fresh_fn = _freshness_dict if full else _compact_freshness
+    items = [
+        {**note_fn(nwf.note), "freshness": fresh_fn(nwf.freshness)} for nwf in results
+    ]
+    return _apply_budget(items, max_chars)
+
+
+@mcp.tool()
+def memory_get(ids: list[str]) -> list[dict[str, Any]]:
+    """Fetch the FULL content of specific notes by id.
+
+    Use after ``memory_search`` / ``memory_get_context`` returned a truncated
+    excerpt and you need the whole note. Pass only the few ids you need.
+    """
     return [
         {**_note_dict(nwf.note), "freshness": _freshness_dict(nwf.freshness)}
-        for nwf in results
+        for nwf in memory.get_notes(ids)
     ]
 
 

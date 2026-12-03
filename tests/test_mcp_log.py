@@ -95,4 +95,4 @@ def test_install_leaves_schemas_and_tool_set_intact():
         for n, t in mcp._tool_manager._tools.items()
     }
     assert after == before
-    assert len(after) == 9
+    assert len(after) == 10
