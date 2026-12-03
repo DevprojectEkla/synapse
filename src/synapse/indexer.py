@@ -119,13 +119,12 @@ def is_indexable_name(name: str) -> bool:
 
 
 def load_root_gitignore(root: str):
-    """Compile the root-level ``.gitignore`` (+ ``.git/info/exclude``) to a spec.
+    """Compile a directory's ``.gitignore`` (+ ``.git/info/exclude``) to a spec.
 
-    Returns a ``pathspec.PathSpec`` (gitwildmatch) or ``None`` when gitignore
-    handling is disabled, ``pathspec`` is unavailable, or there are no patterns.
-    For v1 only the root-level files are honored (not nested per-directory
-    ``.gitignore`` files); :data:`SKIP_DIRS` always applies on top and takes
-    precedence.
+    Used for the root and for each repo directly under it (see :func:`scan_root`). Returns a
+    ``pathspec.PathSpec`` (gitwildmatch) or ``None`` when ``pathspec`` is unavailable or there are no
+    patterns. Deeper per-directory ``.gitignore`` files are not read; :data:`SKIP_DIRS` always applies
+    on top and takes precedence.
     """
     global _pathspec_warned
     try:
@@ -155,6 +154,23 @@ def load_root_gitignore(root: str):
         return pathspec.PathSpec.from_lines("gitignore", lines)
     except (ValueError, KeyError, LookupError):
         return pathspec.PathSpec.from_lines("gitwildmatch", lines)
+
+
+def is_linked_worktree(directory: str) -> bool:
+    """Whether ``directory`` is a linked git worktree (``git worktree add``): a copy of another repo's files.
+
+    A worktree's ``.git`` is a FILE pointing into the main repo's ``.git/worktrees/<name>``. A submodule also has
+    a ``.git`` file, but it points into ``.git/modules/``: it is part of the project and stays indexed.
+    """
+    marker = os.path.join(directory, ".git")
+    if not os.path.isfile(marker):
+        return False
+    try:
+        with open(marker, encoding="utf-8", errors="ignore") as handle:
+            first = handle.readline().strip()
+    except OSError:
+        return False
+    return first.startswith("gitdir:") and "/worktrees/" in first.replace("\\", "/")
 
 
 def gitignored(spec, root: str, abs_path: str, *, is_dir: bool) -> bool:
@@ -214,7 +230,7 @@ def sha256_of_file(path: str) -> str:
 # --- Walk (pure: filesystem -> records, no DB) -------------------------------
 
 
-def scan_root(root: str) -> Iterator[FileRecord]:
+def scan_root(root: str, only_repo: str | None = None) -> Iterator[FileRecord]:
     """Yield a :class:`FileRecord` for every indexable file under ``root``.
 
     Pure: it touches the filesystem but never the database, so the walk,
@@ -233,15 +249,35 @@ def scan_root(root: str) -> Iterator[FileRecord]:
         return
 
     settings = get_settings()
-    spec = load_root_gitignore(root) if settings.respect_gitignore else None
+    respect = settings.respect_gitignore
+    spec = load_root_gitignore(root) if respect else None
+    repo_specs: dict[str, object] = {}  # each repo's own .gitignore, matched relative to the repo
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def ignored(abs_path: str, *, is_dir: bool) -> bool:
+        if gitignored(spec, root, abs_path, is_dir=is_dir):
+            return True
+        if not respect:
+            return False
+        rel = Path(abs_path).relative_to(root).parts
+        if len(rel) < 2:  # the repo directory itself, or a file directly in the root
+            return False
+        repo_dir = os.path.join(root, rel[0])
+        if rel[0] not in repo_specs:
+            repo_specs[rel[0]] = load_root_gitignore(repo_dir)
+        return gitignored(repo_specs[rel[0]], repo_dir, abs_path, is_dir=is_dir)
+
+    # One repo only: walk its directory, paths stay relative to the root (repo = first segment).
+    start = os.path.join(root, only_repo) if only_repo else root
+    if not Path(start).is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
         # Prune in place so os.walk does not descend into skipped dirs.
         dirnames[:] = [
             d
             for d in dirnames
             if d not in SKIP_DIRS
-            and not gitignored(spec, root, os.path.join(dirpath, d), is_dir=True)
+            and not is_linked_worktree(os.path.join(dirpath, d))
+            and not ignored(os.path.join(dirpath, d), is_dir=True)
         ]
         for fname in filenames:
             abs_path = os.path.join(dirpath, fname)
@@ -249,7 +285,7 @@ def scan_root(root: str) -> Iterator[FileRecord]:
                 continue
             if not is_indexable_name(fname):
                 continue
-            if gitignored(spec, root, abs_path, is_dir=False):
+            if ignored(abs_path, is_dir=False):
                 continue
             rel_path = Path(abs_path).relative_to(root).as_posix()
             repo = rel_path.split("/", 1)[0] if "/" in rel_path else "."
@@ -365,27 +401,11 @@ def index_repos(conn: psycopg.Connection | None = None) -> dict[str, object]:
     try:
         with conn.cursor(row_factory=_dict_row()) as cur, conn.transaction():
             for root in roots:
-                seen_rel: set[str] = set()
-                for record in scan_root(root):
-                    repo_counts = counts.setdefault(record.repo, _empty_counts())
-                    try:
-                        status = index_file(cur, record)
-                    except FileNotFoundError:
-                        # Vanished mid-walk (TOCTOU): treat as absent, let the
-                        # per-root deletion sweep reclaim any stale row.
-                        continue
-                    except OSError:
-                        repo_counts["errors"] += 1
-                        logger.warning("Unreadable file, skipped: %s", record.abs_path)
-                        continue
-
-                    if status in (ADDED, CHANGED, UNCHANGED):
-                        repo_counts[status] += 1
-                        seen_rel.add(record.rel_path)
-                    else:  # SKIPPED_LARGE / SKIPPED_BINARY
-                        repo_counts["skipped"] += 1
-
-                removed = _reconcile_deletions(cur, root, seen_rel)
+                root_counts, removed = _index_root(cur, root)
+                for repo, c in root_counts.items():
+                    merged = counts.setdefault(repo, _empty_counts())
+                    for key, value in c.items():
+                        merged[key] += value
                 # Attribute removals by repo is ambiguous once files are gone;
                 # fold them into a synthetic bucket keyed by root for the report.
                 if removed:
@@ -399,16 +419,71 @@ def index_repos(conn: psycopg.Connection | None = None) -> dict[str, object]:
     return {"roots": roots, "counts": counts}
 
 
-def _reconcile_deletions(cur: psycopg.Cursor, root: str, seen_rel: set[str]) -> int:
-    """Delete ``files`` rows under ``root`` whose ``rel_path`` was not seen.
+def _reconcile_deletions(
+    cur: psycopg.Cursor, root: str, seen_rel: set[str], repo: str | None = None
+) -> int:
+    """Delete ``files`` rows under ``root`` (only ``repo``'s when given) whose ``rel_path`` was not seen.
 
     Returns the number of rows removed.
     """
     cur.execute(
-        "DELETE FROM files WHERE root = %s AND rel_path <> ALL(%s)",
-        (root, list(seen_rel)),
+        "DELETE FROM files WHERE root = %s AND rel_path <> ALL(%s) AND (%s::text IS NULL OR repo = %s)",
+        (root, list(seen_rel), repo, repo),
     )
     return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+
+def _index_root(
+    cur: psycopg.Cursor, root: str, only_repo: str | None = None
+) -> tuple[dict[str, dict[str, int]], int]:
+    """Index one root (or one repo of it); return per-repo counts and the number of rows removed."""
+    counts: dict[str, dict[str, int]] = {}
+    seen_rel: set[str] = set()
+    for record in scan_root(root, only_repo=only_repo):
+        repo_counts = counts.setdefault(record.repo, _empty_counts())
+        try:
+            status = index_file(cur, record)
+        except FileNotFoundError:
+            # Vanished mid-walk (TOCTOU): treat as absent, let the deletion sweep reclaim any stale row.
+            continue
+        except OSError:
+            repo_counts["errors"] += 1
+            logger.warning("Unreadable file, skipped: %s", record.abs_path)
+            continue
+        if status in (ADDED, CHANGED, UNCHANGED):
+            repo_counts[status] += 1
+            seen_rel.add(record.rel_path)
+        else:  # SKIPPED_LARGE / SKIPPED_BINARY
+            repo_counts["skipped"] += 1
+    removed = _reconcile_deletions(cur, _normalize_path(root), seen_rel, only_repo)
+    return counts, removed
+
+
+def index_scope(scope, conn: psycopg.Connection | None = None) -> dict[str, object]:
+    """Index the files of a process's OWN spaces (a :class:`synapse.space.Scope`): what ``memory_index`` runs.
+
+    Read-only spaces and other spaces are never touched. A scope entry limited to one repo (a workspace opened
+    on one repo) indexes, and reconciles deletions in, that repo only. Incremental like :func:`index_repos`.
+    Returns totals: ``{"spaces": [...], "files", "added", "changed", "unchanged", "removed", "skipped", "errors"}``.
+    """
+    if scope.unscoped:
+        raise ValueError("No repo root configured: nothing to index (set SYNAPSE_REPO_ROOTS).")
+    totals: dict[str, object] = {"spaces": scope.spaces, **_empty_counts()}
+    own_conn = conn is None
+    conn = conn or db_connect()
+    try:
+        with conn.cursor(row_factory=_dict_row()) as cur, conn.transaction():
+            for entry in scope.entries:
+                counts, removed = _index_root(cur, entry.space, entry.repo)
+                totals["removed"] += removed
+                for c in counts.values():
+                    for key, value in c.items():
+                        totals[key] += value
+    finally:
+        if own_conn:
+            conn.close()
+    totals["files"] = totals["added"] + totals["changed"] + totals["unchanged"]
+    return totals
 
 
 # --- Thin DB indirection (keeps this module importable without a live DB) ----
