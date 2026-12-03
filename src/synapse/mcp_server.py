@@ -388,6 +388,20 @@ def memory_verify(id: str) -> dict[str, Any]:
     return {**_note_dict(nwf.note), "freshness": _freshness_dict(nwf.freshness)}
 
 
+@mcp.tool()
+def memory_index() -> dict[str, Any]:
+    """Index (or refresh) the files of THIS workspace's space, for ``memory_locate`` and note freshness.
+
+    Call it when ``memory_locate`` finds nothing in a project that obviously has files, or once at the start of
+    work on a space that was never indexed. Incremental: only new or changed files are read again, deleted ones
+    are dropped. Never touches another space. Each repo's ``.gitignore`` is honored and git worktrees (copies of
+    another repo) are skipped. Returns totals: files, added, changed, unchanged, removed, skipped, errors.
+    """
+    from . import indexer, space
+
+    return indexer.index_scope(space.current())
+
+
 try:
     from . import mcp_log
 

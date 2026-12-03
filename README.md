@@ -110,17 +110,29 @@ list of options.
 ## How Kiro uses it
 
 Kiro talks to synapse through the MCP server (`synapse serve-mcp`), which
-exposes nine tools:
+exposes these tools (all confined to the process's spaces, see "Spaces"):
 
 | Tool | Purpose |
 | --- | --- |
-| `memory_search` | Semantic search over active notes. |
-| `memory_add` | Store a durable, non-trivial piece of knowledge (deduped). |
-| `memory_update` | Refine an existing note (re-embeds when text changes). |
+| `memory_search` | Semantic search over active notes (compact, size-capped). |
 | `memory_get_context` | Load the active knowledge for one repo. |
+| `memory_get` | The full content of a few notes by id (expands compact results). |
+| `memory_add` | Store a durable, non-trivial piece of knowledge (deduped). Cited files are indexed on the spot. |
+| `memory_update` | Refine an existing note (re-embeds when text changes). |
 | `memory_link` | Create a directed relation between two notes. |
 | `memory_deprecate` | Soft-delete a note (optionally superseded by another). |
+| `memory_verify` | Re-read a note's source files now and mark it verified. |
+| `memory_locate` | Find indexed files by path. |
+| `memory_index` | Index (incrementally) the files of the process's own spaces. |
 | `memory_stats` | Aggregate counts for a quick health overview. |
+| `memory_search_all` | Read-only search across every space; exists only with `SYNAPSE_CROSS_SPACE=on`. |
+
+**What gets indexed**: files with a code or doc extension, up to `SYNAPSE_INDEX_MAX_FILE_BYTES`, outside the
+always-skipped directories (`.git`, `node_modules`, `.venv`, `build`, `target`…). The root's `.gitignore` applies,
+and so does each repo's own `.gitignore` (directly under the root). Linked git worktrees (`git worktree add`: a
+`.git` file pointing into `.git/worktrees/`) are skipped as copies of another repo; submodules are kept. A file a
+note cites is indexed when the note is added, updated or verified, so freshness works without a full
+`index-repos`. `memory_index` (MCP) and `synapse index-repos` (CLI) index the whole space; both are incremental.
 
 To wire it into Kiro, register the server in your workspace's
 `.kiro/settings/mcp.json` with `command: "uv"` and

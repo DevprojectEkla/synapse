@@ -17,7 +17,7 @@ import psycopg
 from pgvector import Vector
 from psycopg.rows import dict_row
 
-from . import db
+from . import db, indexer
 from . import space as spacemod
 from .config import _normalize_path, get_settings
 from .embedding import embed
@@ -256,6 +256,8 @@ def _resolve_source(cur: psycopg.Cursor, ref: SourceRef, space_: str = "") -> di
         )
 
     content_hash = _current_hash_for(cur, repo, rel_path, space_)
+    if content_hash is None and _index_cited(cur, space_, repo, rel_path):
+        content_hash = _current_hash_for(cur, repo, rel_path, space_)
     hashed_at = datetime.now(timezone.utc) if content_hash is not None else None
     return {
         "repo": repo,
@@ -263,6 +265,31 @@ def _resolve_source(cur: psycopg.Cursor, ref: SourceRef, space_: str = "") -> di
         "content_hash": content_hash,
         "hashed_at": hashed_at,
     }
+
+
+def _index_cited(cur: psycopg.Cursor, space_: str, repo: str, rel_path: str) -> bool:
+    """Index (or refresh) one file a note cites, in the note's space. True when the index now holds it.
+
+    A note's sources then resolve without a full ``index-repos``. Only a file of the note's own space, on disk,
+    with an indexable name (the same allowlist, size and binary rules as the indexer) is indexed. An unassigned
+    note (no space) has no root to anchor the file to: nothing is indexed.
+    """
+    if not space_:
+        return False
+    first = rel_path.split("/", 1)[0] if "/" in rel_path else "."
+    if first != repo:  # rel_path is relative to the root and starts with the repo (the indexer's contract)
+        return False
+    abs_path = _normalize_path(str(Path(space_) / rel_path))
+    if not Path(abs_path).is_relative_to(Path(space_)) or not Path(abs_path).is_file():
+        return False
+    if Path(abs_path).is_symlink() or not indexer.is_indexable_name(Path(abs_path).name):
+        return False
+    record = indexer.FileRecord(root=space_, repo=repo, rel_path=rel_path, abs_path=abs_path)
+    try:
+        status = indexer.index_file(cur, record)
+    except OSError:
+        return False
+    return status in (indexer.ADDED, indexer.CHANGED, indexer.UNCHANGED)
 
 
 def _attribute_path_to_root(
@@ -816,6 +843,9 @@ def verify(id: UUID | str, conn: psycopg.Connection | None = None) -> NoteWithFr
                 (note_id,),
             )
             for src in cur.fetchall():
+                # Refresh the file in the index first (incremental): verifying must compare with the file as it
+                # is now, not as the last index-repos saw it.
+                _index_cited(cur, note_space, src["repo"], src["rel_path"])
                 current = _current_hash_for(cur, src["repo"], src["rel_path"], note_space)
                 if current is not None:
                     cur.execute(
