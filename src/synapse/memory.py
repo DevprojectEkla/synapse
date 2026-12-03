@@ -585,6 +585,41 @@ def get_context(
             conn.close()
 
 
+def get_notes(
+    ids: Sequence[UUID | str],
+    conn: psycopg.Connection | None = None,
+) -> list[NoteWithFreshness]:
+    """Return the full notes for ``ids`` (any status), each with its freshness.
+
+    Used to expand compact search/context results on demand. Unknown ids are
+    silently skipped; the order of ``ids`` is preserved.
+    """
+    wanted = [str(i) for i in ids]
+    if not wanted:
+        return []
+    own_conn = conn is None
+    conn = conn or db.connect()
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"SELECT {_NOTE_COLUMNS} FROM notes WHERE id = ANY(%s::uuid[])",
+                (wanted,),
+            )
+            by_id = {str(n.id): n for n in (_row_to_note(r) for r in cur.fetchall())}
+            freshness = _freshness_for_notes(cur, list(by_id))
+        return [
+            NoteWithFreshness(
+                note=by_id[i],
+                freshness=freshness.get(i, NoteFreshness(state=Freshness.UNKNOWN)),
+            )
+            for i in wanted
+            if i in by_id
+        ]
+    finally:
+        if own_conn:
+            conn.close()
+
+
 def _like_escape(s: str) -> str:
     """Escape LIKE/ILIKE metacharacters for a literal substring match.
 

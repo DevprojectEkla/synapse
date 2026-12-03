@@ -50,6 +50,8 @@ def summarize_args(tool_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         }
     if tool_name in ("memory_deprecate", "memory_verify"):
         return {"id": kwargs.get("id")}
+    if tool_name == "memory_get":
+        return {"n_ids": len(kwargs.get("ids") or [])}
     if tool_name == "memory_get_context":
         return {"repo": kwargs.get("repo"), "limit": kwargs.get("limit")}
     if tool_name == "memory_link":
@@ -69,11 +71,12 @@ def summarize_result(
     """Return ``(result_count, note_ids)`` for a tool's return value."""
     try:
         if tool_name == "memory_search":
-            items = result or []
-            return len(items), [
-                (e.get("note") or {}).get("id") for e in items
-            ]
+            items = [e for e in (result or []) if "note" in e]
+            return len(items), [(e.get("note") or {}).get("id") for e in items]
         if tool_name == "memory_get_context":
+            items = [e for e in (result or []) if "id" in e]
+            return len(items), [e.get("id") for e in items]
+        if tool_name == "memory_get":
             items = result or []
             return len(items), [e.get("id") for e in items]
         if tool_name == "memory_locate":
