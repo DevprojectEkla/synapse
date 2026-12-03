@@ -58,6 +58,10 @@ class Settings(BaseSettings):
 
     # --- Behaviour ---
     similarity_threshold: float = 0.90
+    # --- Spaces (see synapse.space) ---
+    # Offer the memory_search_all tool: a read-only search across every space. Off by default, so a client that
+    # does not opt in can never reach another space's notes.
+    cross_space: bool = False  # SYNAPSE_CROSS_SPACE
 
     # --- Repo roots / file index ---
     # A root is a PARENT directory whose immediate children are repos; see the

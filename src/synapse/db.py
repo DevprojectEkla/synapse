@@ -62,6 +62,9 @@ CREATE INDEX IF NOT EXISTS notes_tags_gin  ON notes USING gin (tags);
 -- (1) dependencies first
 CREATE EXTENSION IF NOT EXISTS pg_trgm;  -- gin_trgm_ops for memory_locate
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS last_verified_at timestamptz;
+-- The space a note belongs to (see synapse.space). '' = unassigned (notes from before spaces):
+-- `synapse assign-space` moves them into one.
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS space text NOT NULL DEFAULT '';
 
 -- (2) tables
 CREATE TABLE IF NOT EXISTS files (
@@ -94,6 +97,7 @@ CREATE INDEX IF NOT EXISTS files_abs_idx         ON files (abs_path);
 CREATE INDEX IF NOT EXISTS note_sources_note_idx ON note_sources (note_id);
 CREATE INDEX IF NOT EXISTS note_sources_file_idx ON note_sources (repo, rel_path);
 CREATE INDEX IF NOT EXISTS files_rel_trgm_idx    ON files USING gin (rel_path gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS notes_space_idx       ON notes (space);
 """
 
 

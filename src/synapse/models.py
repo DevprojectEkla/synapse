@@ -63,6 +63,7 @@ class Note(BaseModel):
     status: NoteStatus = NoteStatus.ACTIVE
     confidence: int = 3
     source: str = "kiro-session"
+    space: str = ""  # the root directory this note belongs to ('' = unassigned); see synapse.space
     created_at: datetime
     updated_at: datetime
     last_verified_at: datetime | None = None

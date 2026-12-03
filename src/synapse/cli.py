@@ -365,6 +365,33 @@ def stats() -> None:
     typer.echo(json.dumps(data, indent=2, sort_keys=True))
 
 
+@app.command("spaces")
+def spaces() -> None:
+    """List the spaces (root directories) and their notes. '' = unassigned (notes from before spaces)."""
+    try:
+        rows = memory.list_spaces()
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc))
+    if not rows:
+        typer.echo("No notes.")
+    for r in rows:
+        name = r["space"] or "(unassigned)"
+        typer.echo(f"{name}\t{r['active']} active / {r['notes']} notes")
+
+
+@app.command("assign-space")
+def assign_space(
+    space: str = typer.Argument(..., help="The root directory the notes belong to, e.g. ~/work."),
+    repo: list[str] = typer.Option(None, "--repo", help="Only unassigned notes tagged with this repo (repeatable)."),
+) -> None:
+    """Move unassigned notes into a space. Notes that already have one are never moved."""
+    try:
+        moved = memory.assign_space(space, repos=repo or None)
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc))
+    typer.echo(f"{moved} note(s) moved to {space}.")
+
+
 @app.command("eval-run")
 def eval_run(
     dataset: Path = typer.Option(

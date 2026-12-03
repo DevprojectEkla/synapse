@@ -20,6 +20,7 @@ from typing import Any, Callable
 from mcp.server.mcpserver import MCPServer
 
 from . import memory
+from .config import get_settings
 from .models import AddResult, Note, NoteFreshness
 
 mcp = MCPServer("synapse")
@@ -148,6 +149,10 @@ def memory_search(
     were cut by the size cap.
     """
     results = memory.search(query, repos=repos, types=types, tags=tags, limit=limit)
+    return _search_items(results, detail, max_chars)
+
+
+def _search_items(results: list[Any], detail: str, max_chars: int) -> list[dict[str, Any]]:
     full = detail == "full"
     note_fn: Callable[[Note], dict[str, Any]] = _note_dict if full else _compact_note_dict
     fresh_fn = _freshness_dict if full else _compact_freshness
@@ -160,6 +165,31 @@ def memory_search(
         for r in results
     ]
     return _apply_budget(items, max_chars)
+
+
+def memory_search_all(
+    query: str,
+    repos: list[str] | None = None,
+    types: list[str] | None = None,
+    tags: list[str] | None = None,
+    limit: int = 10,
+    detail: str = "summary",
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """Search the knowledge of EVERY space, not only this workspace's. Read only.
+
+    Use it only when the user asks to look beyond the current workspace (other projects, other teams): notes
+    are normally confined to the current space and ``memory_search`` is the right tool. Each note carries its
+    ``space`` (the root directory it belongs to): say where a finding comes from. Nothing found here can be
+    updated, linked or deprecated from this workspace. Same output shape as ``memory_search``.
+    """
+    results = memory.search_all(query, repos=repos, types=types, tags=tags, limit=limit)
+    return _search_items(results, detail, max_chars)
+
+
+# Offered only to a client that opted in (SYNAPSE_CROSS_SPACE=on): otherwise the tool does not exist at all.
+if get_settings().cross_space:
+    mcp.tool()(memory_search_all)
 
 
 @mcp.tool()
