@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from synapse.config import Settings, _normalize_path
 
 
@@ -72,3 +74,18 @@ def test_normalize_path_containment_is_relative_to(tmp_path):
     # False-prefix trap: /root-sibling is NOT under /root.
     sibling = Path(_normalize_path(str(tmp_path / "root-sibling")))
     assert not sibling.is_relative_to(norm_root)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("/a/b", ["/a/b"]),  # a plain path: what a client gives when the root is its workspace
+        ("/a, /b", ["/a", "/b"]),
+        ('["/a", "/b"]', ["/a", "/b"]),
+        ("/Users/me/My Projects", ["/Users/me/My Projects"]),  # spaces are not separators
+    ],
+)
+def test_repo_roots_from_the_environment_in_every_documented_form(monkeypatch, raw, expected):
+    """Through the environment (as MCP clients set it), not only as a keyword: every form .env.example shows."""
+    monkeypatch.setenv("SYNAPSE_REPO_ROOTS", raw)
+    assert Settings(_env_file=None).repo_roots == expected

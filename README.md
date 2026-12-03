@@ -163,6 +163,37 @@ keep working.
 There is **no authentication**: the server only listens on loopback, and refuses any other address unless
 `--allow-remote` is passed explicitly. Any process of your user session can reach it.
 
+## Spaces: one database, separated knowledge
+
+Every note belongs to a **space**: the root directory it was written from (`SYNAPSE_REPO_ROOTS`), for example
+`~/work` or `~/perso`. A synapse process only sees and writes the notes of its roots' spaces. The confinement is
+applied in SQL by synapse itself, so it does not depend on how the client's agent behaves:
+
+- search, context, `memory_get`, stats and `locate` only return what belongs to the process's spaces;
+- a note of another space cannot be updated, linked, deprecated or verified. Synapse answers "not found", exactly as
+  for an id that does not exist, so it never reveals that the note exists;
+- near-duplicates are only checked within the note's own space;
+- the freshness of a note is computed from the files indexed under its own space. A repo with the same name in
+  another space is a different repo.
+
+A root inside a known space (a workspace opened on one repo, `~/perso/app`) gives that space, restricted to the
+notes tagged with the repo (`app`). New notes written from it go to the space and carry the repo. A process
+without any root (a bare CLI) is **unscoped**: it sees every note, and its new notes are *unassigned*.
+
+```bash
+synapse spaces                                # every space and its note counts ('(unassigned)' = no space yet)
+synapse assign-space ~/work                   # move the unassigned notes (from before spaces) into a space
+synapse assign-space ~/perso --repo app       # ... or only those tagged with a repo
+```
+
+Unassigned notes are visible to no space until they are assigned. After upgrading, run `synapse init-db` (it adds
+the column) and then `assign-space`.
+
+**Searching beyond the space** is a separate tool, `memory_search_all`. It is read only, and each result carries
+the `space` it comes from. The tool **only exists** when the server is started with `SYNAPSE_CROSS_SPACE=on`: a
+client that does not opt in cannot reach another space, even if its agent tries. A client that opts in can still
+ask for your confirmation on each call (in a client with a per-tool approval list, add it there; for Kiro, leave it out of `autoApprove`).
+
 ## Import recomputes embeddings
 
 `synapse import` does **not** trust any stored vectors. It recomputes each
@@ -184,3 +215,5 @@ All settings are environment variables prefixed `SYNAPSE_` (see `.env.example`):
 | `SYNAPSE_DB_PASSWORD` | `synapse` | Database password |
 | `SYNAPSE_EMBEDDING_MODEL` | `jinaai/jina-embeddings-v2-base-code` | fastembed model (768-dim) |
 | `SYNAPSE_SIMILARITY_THRESHOLD` | `0.90` | Cosine similarity at/above which a new note is treated as a near-duplicate |
+| `SYNAPSE_REPO_ROOTS` | none | Roots (parents of repos): the file index, and the **spaces** this process may see (see "Spaces") |
+| `SYNAPSE_CROSS_SPACE` | `off` | `on` offers `memory_search_all`, a read-only search across every space |
