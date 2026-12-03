@@ -12,8 +12,10 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+from typing import Annotated
+
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Split raw env strings on commas and newlines (never on whitespace: macOS
 # paths routinely contain spaces).
@@ -66,7 +68,9 @@ class Settings(BaseSettings):
     # --- Repo roots / file index ---
     # A root is a PARENT directory whose immediate children are repos; see the
     # indexer module and ``.env.example`` for the repo-derivation contract.
-    repo_roots: list[str] = Field(default_factory=list)  # SYNAPSE_REPO_ROOTS
+    # NoDecode: pydantic-settings would JSON-decode a list field before the validator below, rejecting the plain
+    # path and comma forms; the validator parses every form itself (JSON included).
+    repo_roots: Annotated[list[str], NoDecode] = Field(default_factory=list)  # SYNAPSE_REPO_ROOTS
     repo_root: str | None = None  # SYNAPSE_REPO_ROOT (back-compat, single root)
     index_max_file_bytes: int = 2_000_000  # SYNAPSE_INDEX_MAX_FILE_BYTES
     respect_gitignore: bool = True  # SYNAPSE_RESPECT_GITIGNORE

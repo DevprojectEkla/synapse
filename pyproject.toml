@@ -10,7 +10,7 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "pgvector>=0.3.6",
     "pydantic>=2.7",
-    "pydantic-settings>=2.3",
+    "pydantic-settings>=2.7",  # NoDecode (SYNAPSE_REPO_ROOTS as a plain path)
     "pathspec>=0.12",
 ]
 
