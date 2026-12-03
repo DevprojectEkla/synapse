@@ -510,22 +510,27 @@ def _search(
 
 
 def _require_visible(cur: psycopg.Cursor, *ids: UUID | str) -> str:
-    """Raise ``ValueError("Note … not found")`` unless every id is a note of this process's spaces.
+    """Raise unless every id is a note this process may WRITE (update, link, deprecate, verify).
 
-    A note of another space is reported exactly like a missing one, so its existence is not revealed. Returns the
-    space of the first note (where its sources resolve).
+    A note of a space it cannot read is reported exactly like a missing one (``not found``), so its existence is
+    not revealed. A note of a read-only space (``SYNAPSE_READ_SPACES``) is visible anyway: the error says it is read
+    only. Returns the space of the first note (where its sources resolve).
     """
     wanted = list(dict.fromkeys(_validate_uuid(i) for i in ids))
-    clause, params = spacemod.current(cur).clause()
+    scope = spacemod.current(cur)
+    read_clause, read_params = scope.clause()
+    write_clause, write_params = scope.write_clause()
     cur.execute(
-        f"SELECT id, space FROM notes WHERE id = ANY(%s::uuid[]) AND {clause}",
-        (wanted, *params),
+        f"SELECT id, space, ({write_clause}) AS writable FROM notes WHERE id = ANY(%s::uuid[]) AND {read_clause}",
+        (*write_params, wanted, *read_params),
     )
-    found = {str(r["id"]): r["space"] for r in cur.fetchall()}
+    found = {str(r["id"]): (r["space"], r["writable"]) for r in cur.fetchall()}
     for i in wanted:
         if i not in found:
             raise ValueError(f"Note {i} not found")
-    return found[wanted[0]]
+        if not found[i][1]:
+            raise ValueError(f"Note {i} belongs to the space {found[i][0]}, read only from here")
+    return found[wanted[0]][0]
 
 
 _UPDATABLE_FIELDS = {
@@ -955,6 +960,7 @@ def stats(conn: psycopg.Connection | None = None) -> dict[str, Any]:
 
         return {
             "spaces": scope.spaces,  # [] = unscoped (no root configured): every note
+            "read_spaces": list(scope.readable),  # counted too, read only
             "total": total,
             "by_type": by_type,
             "by_repo": by_repo,

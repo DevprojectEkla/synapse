@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # Offer the memory_search_all tool: a read-only search across every space. Off by default, so a client that
     # does not opt in can never reach another space's notes.
     cross_space: bool = False  # SYNAPSE_CROSS_SPACE
+    # Other spaces this process may READ, in addition to its roots' (e.g. a shared knowledge space): their notes
+    # show up in search, context and memory_get with their `space`, but cannot be written, linked or deprecated.
+    # Same forms as SYNAPSE_REPO_ROOTS.
+    read_spaces: Annotated[list[str], NoDecode] = Field(default_factory=list)  # SYNAPSE_READ_SPACES
 
     # --- Repo roots / file index ---
     # A root is a PARENT directory whose immediate children are repos; see the
@@ -80,7 +84,7 @@ class Settings(BaseSettings):
     eval_history_path: str | None = None  # SYNAPSE_EVAL_HISTORY_PATH
     usage_logging_enabled: bool = True  # SYNAPSE_USAGE_LOGGING_ENABLED
 
-    @field_validator("repo_roots", mode="before")
+    @field_validator("repo_roots", "read_spaces", mode="before")
     @classmethod
     def _parse_repo_roots(cls, value: object) -> object:
         """Parse ``SYNAPSE_REPO_ROOTS`` from env, tolerant of human input.

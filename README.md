@@ -189,6 +189,12 @@ synapse assign-space ~/perso --repo app       # ... or only those tagged with a 
 Unassigned notes are visible to no space until they are assigned. After upgrading, run `synapse init-db` (it adds
 the column) and then `assign-space`.
 
+**Shared spaces, read only.** `SYNAPSE_READ_SPACES` lists other spaces this process may *read* in addition to its
+own (same forms as `SYNAPSE_REPO_ROOTS`), for example a space of conventions shared by every project. Their notes
+appear in search, context, `memory_get` and stats with their `space`. They cannot be updated, linked, deprecated or
+verified from here: synapse says the note is read only. New notes always go to the process's own space. A space
+that is not listed stays invisible, so reading `shared` from `work` does not open `perso`.
+
 **Searching beyond the space** is a separate tool, `memory_search_all`. It is read only, and each result carries
 the `space` it comes from. The tool **only exists** when the server is started with `SYNAPSE_CROSS_SPACE=on`: a
 client that does not opt in cannot reach another space, even if its agent tries. A client that opts in can still
@@ -217,3 +223,4 @@ All settings are environment variables prefixed `SYNAPSE_` (see `.env.example`):
 | `SYNAPSE_SIMILARITY_THRESHOLD` | `0.90` | Cosine similarity at/above which a new note is treated as a near-duplicate |
 | `SYNAPSE_REPO_ROOTS` | none | Roots (parents of repos): the file index, and the **spaces** this process may see (see "Spaces") |
 | `SYNAPSE_CROSS_SPACE` | `off` | `on` offers `memory_search_all`, a read-only search across every space |
+| `SYNAPSE_READ_SPACES` | none | Other spaces read (never written) in addition to the roots' own |
