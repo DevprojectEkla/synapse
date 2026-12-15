@@ -1,6 +1,8 @@
 [project]
 name = "synapse"
 version = "0.1.0"
+license = "MIT"
+license-files = ["LICENSE"]
 description = "Cross-session project memory for Kiro: a local stdio MCP server + CLI backed by Postgres/pgvector and local fastembed embeddings."
 requires-python = ">=3.11"
 dependencies = [
