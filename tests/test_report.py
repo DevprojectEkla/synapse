@@ -114,3 +114,14 @@ def test_bad_window_raises():
         build_report([], [], "7days", NOW)
     with pytest.raises(ValueError):
         build_report([], [], "", NOW)
+
+
+def test_tokens_served_are_estimated_from_result_chars_and_skip_old_events():
+    sized = {**_event("memory_get_context", 5.0), "result_chars": 4000}
+    legacy = _event("memory_get_context", 5.0)  # logged before the size existed
+    data = build_report([sized, legacy], [], "7d", NOW)
+
+    tool = data.usage.per_tool["memory_get_context"]
+    assert tool.count == 2
+    assert tool.result_chars_total == 4000
+    assert tool.approx_tokens_total == 1000

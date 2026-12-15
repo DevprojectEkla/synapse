@@ -8,6 +8,7 @@ alter a tool call.
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -95,6 +96,14 @@ def summarize_result(
     return None, []
 
 
+def _result_chars(result: Any) -> int | None:
+    """Size of the serialized result, i.e. what the MCP client puts in the agent's context."""
+    try:
+        return len(json.dumps(result, default=str))
+    except Exception:
+        return None
+
+
 def _emit(
     tool_name: str,
     kwargs: dict[str, Any],
@@ -111,6 +120,7 @@ def _emit(
         note_ids=[str(i) for i in note_ids if i is not None],
         latency_ms=latency_ms,
         ok=ok,
+        result_chars=_result_chars(result) if ok else None,
     )
     usagelog.append_event(event.model_dump(mode="json"))
 

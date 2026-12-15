@@ -20,6 +20,10 @@ from ..models import (
 )
 from .history import _int_keys
 
+# Rough rule of thumb for English/code text with common tokenizers. An estimate, not a measurement: use it to
+# compare configurations with each other, not as a billing figure.
+CHARS_PER_TOKEN = 4
+
 _WINDOW_RE = re.compile(r"^(\d+)([dh])$")
 
 
@@ -68,11 +72,19 @@ def _usage_block(
             continue
         latencies.setdefault(tool, []).append(float(event.get("latency_ms") or 0.0))
 
+    served: dict[str, int] = {}
+    for event in in_window:
+        chars = event.get("result_chars")
+        if isinstance(event.get("tool"), str) and isinstance(chars, int):
+            served[event["tool"]] = served.get(event["tool"], 0) + chars
+
     per_tool = {
         tool: ToolUsage(
             count=len(values),
             latency_ms_median=round(statistics.median(values), 1),
             latency_ms_p95=round(_p95(values), 1),
+            result_chars_total=served.get(tool, 0),
+            approx_tokens_total=served.get(tool, 0) // CHARS_PER_TOKEN,
         )
         for tool, values in latencies.items()
         if values

@@ -96,3 +96,22 @@ def test_install_leaves_schemas_and_tool_set_intact():
     }
     assert after == before
     assert len(after) == 11
+
+
+def test_emit_records_the_size_served_to_the_agent(monkeypatch):
+    events = []
+    monkeypatch.setattr(usagelog, "append_event", events.append)
+    result = [{"note": {"id": "a", "content": "x" * 100}}]
+
+    mcp_log._emit("memory_search", {"query": "q"}, result, True, 1.0)
+
+    assert events[0]["result_chars"] == len(__import__("json").dumps(result))
+
+
+def test_emit_records_no_size_for_a_failed_call(monkeypatch):
+    events = []
+    monkeypatch.setattr(usagelog, "append_event", events.append)
+
+    mcp_log._emit("memory_search", {"query": "q"}, None, False, 1.0)
+
+    assert events[0]["result_chars"] is None

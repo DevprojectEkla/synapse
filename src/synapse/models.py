@@ -190,6 +190,9 @@ class UsageEvent(BaseModel):
     note_ids: list[str] = Field(default_factory=list)
     latency_ms: float
     ok: bool
+    # Size of the JSON the tool returned to the client (what lands in the agent's context). None on events
+    # logged before this field existed. Tokens are estimated from it in the report (see eval.report).
+    result_chars: int | None = None
 
 
 class EvalCase(BaseModel):
@@ -246,6 +249,9 @@ class ToolUsage(BaseModel):
     count: int = 0
     latency_ms_median: float = 0.0
     latency_ms_p95: float = 0.0
+    # Characters served to the agent, and the token estimate derived from them (events that carry a size only).
+    result_chars_total: int = 0
+    approx_tokens_total: int = 0
 
 
 class ReportUsage(BaseModel):
