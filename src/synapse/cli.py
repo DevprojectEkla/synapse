@@ -672,11 +672,11 @@ def report(
         fg=typer.colors.GREEN,
     )
     if data.usage.per_tool:
-        header = f"{'tool':<22} {'count':>6} {'median ms':>10} {'p95 ms':>10}"
+        header = f"{'tool':<22} {'count':>6} {'median ms':>10} {'p95 ms':>10} {'~tokens served':>15}"
         typer.echo(header)
         for tool in sorted(data.usage.per_tool):
             t = data.usage.per_tool[tool]
-            typer.echo(f"{tool:<22} {t.count:>6} {t.latency_ms_median:>10.1f} {t.latency_ms_p95:>10.1f}")
+            typer.echo(f"{tool:<22} {t.count:>6} {t.latency_ms_median:>10.1f} {t.latency_ms_p95:>10.1f} {t.approx_tokens_total:>15}")
     else:
         typer.echo("    No usage logged yet.")
     if data.usage.search_hit_rate is not None:
