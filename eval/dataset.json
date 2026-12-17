@@ -1,5 +1,5 @@
 {
-  "version": "2026.11.09",
+  "version": "2026.12.15",
   "cases": [
     {
       "label": "eval scope/requirements",
@@ -7,8 +7,8 @@
       "expected": ["b287100b-726c-43e9-b010-910f6e44128d"]
     },
     {
-      "label": "repo relocation",
-      "query": "where does the synapse project live and how was it relocated",
+      "label": "dropped or moved root",
+      "query": "what happens to the file index when a repo root is removed or the project folder is moved",
       "expected": ["399b3ede-8bf8-4527-8725-85349acfed42"]
     },
     {
